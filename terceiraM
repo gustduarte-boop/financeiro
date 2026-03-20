@@ -1,0 +1,1983 @@
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import numpy as np
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.lib import colors
+from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, KeepTogether,
+    TableStyle, HRFlowable, Image, PageBreak)
+from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
+import io
+
+np.random.seed(42)
+
+# ── PREMISSAS ──────────────────────────────────────────────────────────────────
+CAMBIO        = 5.80
+MIGRATE_M     = 38    # mar/2029
+TRANSITION_M  = 39    # abr/2029
+SALARY_M      = 47    # dez/2029 (8 meses após retorno)
+IBKR_RATE     = 0.08
+SAV_RATE      = 0.08
+PEN_RATE      = 0.0692
+SAV_PMT_TOTAL = 1_133.0   # USD/mês EE+ER (auditado holerite)
+PEN_PMT_ER    =   566.0   # USD/mês KAUST ER
+IPCA          = 0.045
+CDI           = 0.105
+SELIC         = 0.1325
+# CDI líquido: LCI 93% CDI com 5% IR (MP 2025) ≈ 88,35% CDI bruto
+# Mais conservador que LCI isenta (90%), mais realista que Nubank 100% tributado
+CDI_LIQ_FATOR = 0.8835   # taxa efetiva = CDI × 0,8835
+SELIC_LIQ     = SELIC * CDI_LIQ_FATOR   # ~11,70% a.a. líquido
+CUSTO_HOJE    = 14_000.0
+N_MONTHS      = 84    # jan/2026 (m=0) … dez/2032 (m=83)
+
+IM1_START = 8    # set/2026
+IM2_START = 21   # out/2027
+
+# ── FATOR CAPEX — TRIPARTITE BASE ─────────────────────────────────────────────
+FATOR_CAPEX   = 1.5   # base — usar FATOR_CAPEX_DICT por cenário na simulação
+
+# ── PLANO SAÚDE ANS ───────────────────────────────────────────────────────────
+# Base 2026: homem ~40 anos, plano individual nacional
+SAUDE_2026    = 1_100.0   # R$/mês
+SAUDE_REAJ    = 0.10      # 10% a.a.
+# Faixas etárias: +32% aos 44, +80% aos 49 (sobre a base sem faixa)
+IDADE_RET_M3  = 53   # idade real no retorno mar/2029 (nascido 07/08/1975)
+
+def plano_saude(m_desde_retorno):
+    """Retorna custo do plano de saúde em R$/mês a partir do retorno ao Brasil."""
+    anos = m_desde_retorno / 12
+    base = SAUDE_2026 * ((1 + SAUDE_REAJ) ** (3 + anos))  # base já em 2029
+    idade = IDADE_RET_M3 + int(anos)
+    if idade >= 49:   mult = 1.80
+    elif idade >= 44: mult = 1.32
+    else:             mult = 1.00
+    return base * mult
+
+# ── MANUTENÇÃO ────────────────────────────────────────────────────────────────
+MANUT_MES     = 2_000.0   # R$/mês — R$60k a cada 5 anos por terreno × 2 terrenos
+
+# ── OURO ──────────────────────────────────────────────────────────────────────
+OURO_FRAC     = 0.08   # 8% do IBKR como hedge
+OURO_RATE     = 0.06   # 6% a.a. de apreciação — não gera renda passiva
+
+# ── KAUST FASE 1 — MASTER ──────────────────────────────────────────────────────
+SAL_SAR       = 27_221.82   # NET PAY (já deduzido EE savings + saúde)
+USD_SAR       = 3.75
+CUSTO_SAR     = 8_500.0    # SAR/mês (SAR 6.500 base + SAR 2.000 viagens)
+# Arquitetura Fase 1: IBKR_TETO fixo → excedente vai ao Brasil até CDI_res R$200k → depois fundo SAR
+IBKR_TETO_USD = 2_800.0    # USD/mês — teto deliberado Master (Plano Executivo v4)
+# Excedente mensal: (NET_PAY - CUSTO_SAR)/USD_SAR - IBKR_TETO = ~USD 2.192/mês → Brasil/fundo SAR
+EXCEDENTE_F1  = (SAL_SAR - CUSTO_SAR) / USD_SAR - IBKR_TETO_USD  # ~USD 2.192
+FUNDO_SAR_TETO_BRL = 120_000.0   # R$ — teto fundo SAR (igual ao TM)
+SABB_RATE         = 0.044 / 12   # SABB Commodity Investment Account ~4,4% a.a. (mar/2026)
+# Travel Allowance: SAR 9.100 = USD 2.427 em jan/2027, jan/2028, jan/2029
+TRAVEL_USD    = 9_100.0 / USD_SAR   # USD 2.427/evento
+TRAVEL_MESES  = {12, 24, 36}        # jan/2027, jan/2028, jan/2029
+CDI_RES_TETO  = 200_000.0
+# FATOR_CAPEX por cenário
+FATOR_CAPEX_DICT  = {'pessim': 1.2, 'base': 1.5, 'otim': 1.8}
+
+# Pagamentos ao sócio — compra de participação adicional no terreno maior (50%→66%)
+# Total R$100k: entrada R$50k (12/fev) + 10×R$5k. Saldo inicial R$113.147 é extrato
+# de mar/2026 — já reflete R$55k pagos (entrada fev + parcela 1 mar). Restam 9 parcelas.
+# Saem do envio Brasil (reduzem excedente que iria ao CDI_res ou fundo SAR):
+SOCIO_PAGAMENTOS = {
+    3:  5_000, 4:  5_000, 5:  5_000, 6:  5_000, 7:  5_000,
+    8:  5_000, 9:  5_000, 10: 5_000, 11: 5_000,
+}
+
+SALARY_SCENARIOS = {
+    'ultra':  {'sal': 0,      'color': '#E24B4A', 'label': 'Ultra pessimista\n(sem salário)'},
+    'pessim': {'sal': 8_000,  'color': '#EF9F27', 'label': 'Pessimista\n(R$8k/mês)'},
+    'inter':  {'sal': 12_000, 'color': '#1D9E75', 'label': 'Base\n(R$12k/mês)'},
+    'otim':   {'sal': 16_000, 'color': '#185FA5', 'label': 'Otimista\n(R$16k/mês)'},
+}
+
+months_pt = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez']
+def mlabel(m): return f"{months_pt[m%12]}/{2026+m//12}"
+
+def fv(pv, pmt, rate, n):
+    r = rate/12; b = pv
+    for _ in range(n): b = b*(1+r)+pmt
+    return b
+
+def custo_vida(m): return CUSTO_HOJE*((1+IPCA/12)**max(0,m-2))
+def savings_raw(m): return fv(47223,1_133,SAV_RATE,m)*CAMBIO  # USD 566 EE + USD 566 ER
+def pension_raw(m): return fv(19630,566,PEN_RATE,m)*CAMBIO
+
+# ── IRPF 2026 — Lei 15.270/2025 ──────────────────────────────────────────────
+# Isenção total até R$5.000/mês
+# Desconto progressivo R$5.000–R$7.350 (redutor linear)
+# Acima R$7.350: tabela progressiva tradicional sem alteração
+# Salário professor visitante: já líquido (IRRF retido na fonte)
+# Bolsa pesquisador: isenta
+
+def irpf_aluguel(rim_bruta):
+    """IRPF 2026 sobre renda de aluguel. Retorna imposto mensal em R$."""
+    r = rim_bruta
+    # Tabela progressiva tradicional
+    if r <= 2_428.80:
+        imp = 0.0
+    elif r <= 2_826.65:
+        imp = (r - 2_428.80) * 0.075
+    elif r <= 3_751.05:
+        imp = (2_826.65-2_428.80)*0.075 + (r-2_826.65)*0.15
+    elif r <= 4_664.68:
+        imp = (2_826.65-2_428.80)*0.075 + (3_751.05-2_826.65)*0.15 + (r-3_751.05)*0.225
+    else:
+        imp = (2_826.65-2_428.80)*0.075 + (3_751.05-2_826.65)*0.15 + \
+              (4_664.68-3_751.05)*0.225 + (r-4_664.68)*0.275
+    # Redutor adicional 2026
+    if r <= 5_000.0:
+        return 0.0
+    elif r <= 7_350.0:
+        frac = (r - 5_000.0) / 2_350.0
+        return imp * frac
+    return imp
+
+def rim_liq(rim_bruta):
+    """Renda líquida após IRPF 2026."""
+    return max(0, rim_bruta - irpf_aluguel(rim_bruta))
+
+# ── Im.1 — BENCHMARK AIRBNB CORUMBAU AUDITADO (ChatGPT, mar/2026) ─────────────
+# Produto: 75m², 2Q, piscina protagonista, rústico sofisticado, índice apelo 4.7
+# Benchmarking: 12 comparáveis (CBA-01 a CBA-12), janelas mai/out/nov/réveillon
+# SPE: 100% (sem sócio) · Sem parcela CEF · OPEX 21% gestão própria
+# Sazonalidade: alta=jan/fev/mai/dez, ombro=mar/abr/set/out/nov, baixa=jun/jul/ago
+IM1_OPEX = 0.21   # gestão própria / sócio local
+
+def renda_liq_im1(m, modo='base', frac_occ=1.0):
+    """Renda líquida Im.1 parametrizada por cenário.
+    modo: 'conservador' | 'base' | 'otimista'
+    frac_occ: multiplicador de ocupação (ex: 0.70 para ultra pessimista)
+    Mantém assinatura compatível: renda_liq_im1(m) = cenário base, frac_occ=1.0
+    """
+    if m < IM1_START: return 0
+    age = m - IM1_START
+
+    if modo == 'conservador':
+        # Tickets piso (ChatGPT), 146n/ano (40%), compressão −3%/ano real a partir m=36
+        tick = {'alta': 620, 'ombro': 460, 'baixa': 380, 'rev': 850}
+        noit = {'alta':  35, 'ombro':  55, 'baixa':  49, 'rev':   7}  # 146n
+        mat_meses, mat_frac = 10, 0.85
+        comp_inicio, comp_taxa = 36, -0.03
+    elif modo == 'otimista':
+        # Tickets benchmarking, 209n/ano (57%), sem compressão
+        tick = {'alta': 820, 'ombro': 620, 'baixa': 480, 'rev': 1400}
+        noit = {'alta':  52, 'ombro':  90, 'baixa':  58, 'rev':   9}  # 209n
+        mat_meses, mat_frac = 6, 0.85
+        comp_inicio, comp_taxa = None, 0.0
+    else:  # base
+        # Tickets intermediários, 182n/ano (50%), sem compressão
+        tick = {'alta': 720, 'ombro': 530, 'baixa': 430, 'rev': 1100}
+        noit = {'alta':  45, 'ombro':  75, 'baixa':  55, 'rev':   7}  # 182n
+        mat_meses, mat_frac = 8, 0.85
+        comp_inicio, comp_taxa = None, 0.0
+
+    # Maturação
+    mat = mat_frac if age < mat_meses else 1.0
+    # IPCA
+    ipca_f = (1 + IPCA/12) ** age
+    # Compressão competitiva (ticket real cai além do IPCA)
+    if comp_inicio and age >= comp_inicio:
+        comp = (1 + comp_taxa) ** ((age - comp_inicio) / 12)
+    else:
+        comp = 1.0
+
+    # Receita bruta anual → mensal
+    bruto_anual = sum(tick[t] * noit[t] for t in ['alta','ombro','baixa','rev'])
+    bruto_mes = bruto_anual / 12 * mat * ipca_f * comp * frac_occ * (1 - IM1_OPEX)
+    return rim_liq(bruto_mes)
+
+# ── Im.2 — BENCHMARK MANDALA/BUDIÃO AUDITADO ─────────────────────────────────
+# Produto: pousada boutique, 6 suítes independentes, modelo Casa Mandala
+# Ticket: R$1.300 alta / R$1.000 ombro / R$900 baixa (por suíte/noite)
+# Ocupação: 108n alta + 54n ombro + 19n baixa = 181 noites/ano
+# Sazonalidade: alta=jan/fev/mai/dez, ombro=mar/abr/out/nov, baixa=jun/jul/ago/set
+# Maturação: 2 anos (−30% ano1, −15% ano2, pleno a partir de out/2029)
+# Prestação Caixa: R$5.038/mês (R$560k × 9% a.a. × 20 anos)
+# SPE: 66%
+
+TICK_ALTA_IM2  = 1_300.0
+TICK_OMBRO_IM2 = 1_000.0
+TICK_BAIXA_IM2 =   900.0
+N_SUITES       = 6
+SPE            = 0.66
+PARCELA_CAIXA  = 5_038.0   # R$/mês — legado; usar parcela_cef_sac() para SAC real
+
+# ── PARCELA CEF SAC DECRESCENTE ────────────────────────────────────────────────
+# Financiamento R$800k, 11,19% a.a., 420 meses, carência 12 meses (só juros)
+CEF_PRINCIPAL = 800_000.0
+CEF_TAXA_AA   = 0.1119
+CEF_TAXA_MM   = CEF_TAXA_AA / 12
+CEF_PRAZO     = 420
+CEF_AMORT     = CEF_PRINCIPAL / CEF_PRAZO   # R$1.905/mês (SAC fixo)
+
+def parcela_cef_sac(m_desde_im2):
+    """Parcela SAC do CEF. m_desde_im2=0 = out/2027 (início obra).
+    Carência 12 meses: só juros sobre saldo liberado progressivamente.
+    SAC começa no mês 12 (pós-obra)."""
+    if m_desde_im2 < 0:
+        return 0.0
+    if m_desde_im2 < 12:
+        # Carência: juros sobre saldo já liberado (obra libera linearmente)
+        frac_liberada = (m_desde_im2 + 1) / 12
+        saldo = CEF_PRINCIPAL * frac_liberada
+        return saldo * CEF_TAXA_MM
+    else:
+        # SAC: amortização fixa + juros sobre saldo devedor residual
+        m_sac = m_desde_im2 - 12   # meses desde início do SAC
+        saldo = CEF_PRINCIPAL - CEF_AMORT * m_sac
+        if saldo <= 0:
+            return 0.0
+        return CEF_AMORT + saldo * CEF_TAXA_MM
+
+def frac_maturacao_im2(m):
+    """Fração da renda plena conforme maturação (2 anos)."""
+    age = m - IM2_START
+    if age < 0:    return 0.0
+    if age < 12:   return 0.70   # ano 1: −30%
+    if age < 24:   return 0.85   # ano 2: −15%
+    return 1.00                  # pleno a partir de out/2029
+
+def diaria_alta_im2(m):
+    if m < IM2_START: return 0
+    age = m - IM2_START
+    return TICK_ALTA_IM2 * frac_maturacao_im2(m) * ((1+IPCA/12)**age)
+
+def diaria_baixa_im2(m):
+    if m < IM2_START: return 0
+    age = m - IM2_START
+    return TICK_BAIXA_IM2 * frac_maturacao_im2(m) * ((1+IPCA/12)**age)
+
+def renda_liq_im2(m):
+    if m < IM2_START: return 0
+    age = m - IM2_START
+    frac = frac_maturacao_im2(m)
+    alta  = TICK_ALTA_IM2  * frac * ((1+IPCA/12)**age)
+    ombro = TICK_OMBRO_IM2 * frac * ((1+IPCA/12)**age)
+    baixa = TICK_BAIXA_IM2 * frac * ((1+IPCA/12)**age)
+    # 181 noites: 108 alta + 54 ombro + 19 baixa
+    bruto = N_SUITES * (108*alta + 54*ombro + 19*baixa) * 0.75 * SPE / 12
+    liq   = rim_liq(bruto)
+    parc  = parcela_cef_sac(m - IM2_START) * SPE
+    return max(0, liq - parc)
+
+def renda_total_im(m): return renda_liq_im1(m)+renda_liq_im2(m)
+
+# ── Im.2 PARAMÉTRICA — para cenários compostos ────────────────────────────────
+def renda_im2_param(m, modo='base', frac_occ=1.0):
+    """
+    Calcula renda Im.2 para diferentes modos de operação.
+    modo: 'base' (6 suítes), 'conservador' (casa inteira), 'otimista' (6 suítes +20%)
+    frac_occ: multiplicador de ocupação
+    """
+    if m < IM2_START: return 0
+    age = m - IM2_START
+
+    if modo == 'conservador':
+        # Casa inteira — benchmark Casa do Farol escalado para 12 pessoas
+        # Ticket: R$2.700 alta / R$2.500 ombro / R$2.400 baixa
+        # Maturação: 3 anos
+        if age < 12:   frac = 0.70
+        elif age < 24: frac = 0.85
+        elif age < 36: frac = 0.92
+        else:          frac = 1.00
+        alta  = 2_700 * frac * ((1+IPCA/12)**age)
+        ombro = 2_500 * frac * ((1+IPCA/12)**age)
+        baixa = 2_400 * frac * ((1+IPCA/12)**age)
+        # 95 noites/ano: 55n alta + 25n ombro + 15n baixa
+        bruto = (55*alta + 25*ombro + 15*baixa) * frac_occ * 0.75 * SPE / 12
+
+    elif modo == 'otimista':
+        # 6 suítes +20% ticket, maturação 1,5 anos, ocupação +10%
+        if age < 9:    frac = 0.70
+        elif age < 18: frac = 0.85
+        else:          frac = 1.00
+        alta  = 1_560 * frac * ((1+IPCA/12)**age)   # +20% base
+        ombro = 1_200 * frac * ((1+IPCA/12)**age)
+        baixa = 1_080 * frac * ((1+IPCA/12)**age)
+        # 200 noites: 118n alta + 60n ombro + 22n baixa
+        bruto = N_SUITES * (118*alta + 60*ombro + 22*baixa) * frac_occ * 0.75 * SPE / 12
+
+    else:  # base
+        frac = frac_maturacao_im2(m)
+        alta  = TICK_ALTA_IM2  * frac * ((1+IPCA/12)**age)
+        ombro = TICK_OMBRO_IM2 * frac * ((1+IPCA/12)**age)
+        baixa = TICK_BAIXA_IM2 * frac * ((1+IPCA/12)**age)
+        bruto = N_SUITES * (108*alta + 54*ombro + 19*baixa) * frac_occ * 0.75 * SPE / 12
+
+    liq  = rim_liq(bruto)
+    parc = parcela_cef_sac(m - IM2_START) * SPE
+    return max(0, liq - parc)
+
+def im1_mkt_param(m, fator=1.5, r=0.10):
+    if m < IM1_START: return 136_195
+    return (136_195 + 170_000*fator)*((1+r/12)**(m-IM1_START))
+
+def im2_mkt_param(m, fator=1.5, r=0.10):
+    if m < IM2_START: return 523_000
+    return (523_000 + 700_000*fator*SPE)*((1+r/12)**(m-IM2_START))
+
+# ── SIMULAÇÃO COMPOSTA ────────────────────────────────────────────────────────
+def simulate_comp(sal_val, im2_modo='base', frac_occ=1.0,
+                  im2_delay=0, fator_capex=1.5, im1_modo='base', im1_frac_occ=1.0):
+    """Simulação composta Master — CDI_res + LCI, fundo SAR, Travel Allowance."""
+    bal_ibkr = 10594 * CAMBIO * (1 - OURO_FRAC)
+    bal_ouro  = 10594 * CAMBIO * OURO_FRAC
+    cdi_res = 105_585 + 7_562
+    lci     = 0.0
+    fundo_sar = 0.0   # reserva SAR em BRL — acumula quando CDI_res >= teto
+    ibkr_o = {}; cdi_o = {}; lci_o = {}; fundo_o = {}; saque_o = {}; exc_o = {}
+    im2_start_ef = IM2_START + im2_delay
+
+    for m in range(N_MONTHS):
+        rim1 = renda_liq_im1(m, im1_modo, im1_frac_occ)
+        rim2 = renda_im2_param(m - im2_delay, im2_modo, frac_occ) if m >= im2_start_ef else 0
+        rim  = rim1 + rim2
+        saque = 0
+
+        if m < MIGRATE_M:
+            sal_m = SAL_SAR * (1.04 ** (m // 12)) if m > 0 else SAL_SAR
+            ibkr_teto = IBKR_TETO_USD * (1.04 ** (m // 12))  # reajusta com salário
+            excedente_usd = max(0, (sal_m - CUSTO_SAR) / USD_SAR - ibkr_teto)
+            travel_extra = TRAVEL_USD if m in TRAVEL_MESES else 0.0
+            excedente_brl = excedente_usd * CAMBIO + (rim1 if m >= IM1_START else 0)
+            # Parcela sócio reduz excedente enviado ao Brasil
+            excedente_brl = max(0, excedente_brl - SOCIO_PAGAMENTOS.get(m, 0))
+            # Roteamento: CDI_res até teto → fundo SAR até R$120k → LCI
+            if cdi_res < CDI_RES_TETO:
+                para_cdi = min(excedente_brl, CDI_RES_TETO - cdi_res)
+                resto = excedente_brl - para_cdi
+                cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12) + para_cdi
+            else:
+                resto = excedente_brl
+                cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12)
+            fundo_sar = fundo_sar*(1+SABB_RATE)
+            # Teto R$120k: rendimento + novos aportes acima do teto → LCI
+            if fundo_sar > FUNDO_SAR_TETO_BRL:
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12) + (fundo_sar - FUNDO_SAR_TETO_BRL) + resto
+                fundo_sar = FUNDO_SAR_TETO_BRL
+            elif fundo_sar + resto <= FUNDO_SAR_TETO_BRL:
+                fundo_sar += resto
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            else:
+                para_fundo = FUNDO_SAR_TETO_BRL - fundo_sar
+                fundo_sar = FUNDO_SAR_TETO_BRL
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12) + (resto - para_fundo)
+            if cdi_res > CDI_RES_TETO:
+                lci += cdi_res - CDI_RES_TETO; cdi_res = CDI_RES_TETO
+            aporte_ibkr = ibkr_teto + travel_extra
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) + aporte_ibkr*(1-OURO_FRAC)*CAMBIO
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12) + aporte_ibkr*OURO_FRAC*CAMBIO
+        elif m == MIGRATE_M:
+            sav_pen = savings_raw(MIGRATE_M) + pension_raw(MIGRATE_M)
+            # fundo SAR convertido a USD → IBKR junto com Savings+Pension
+            fundo_usd = fundo_sar / CAMBIO
+            total_migracao = sav_pen + fundo_usd * CAMBIO
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) + total_migracao*(1-OURO_FRAC)
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)  + total_migracao*OURO_FRAC
+            cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12) + rim1
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            fundo_sar = 0.0
+        elif m < TRANSITION_M:
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12)
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)
+            cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12)
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+        else:
+            m_ret = m - TRANSITION_M
+            custo = custo_vida(m) + plano_saude(m_ret) + MANUT_MES
+            sal = sal_val if m >= SALARY_M else 0
+            rec = rim + sal
+            cdi_res = cdi_res*(1+SELIC_LIQ/12)
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            if rec >= custo:
+                exc = rec - custo; exc_o[m] = exc
+                if cdi_res < CDI_RES_TETO:
+                    repo = min(exc, CDI_RES_TETO - cdi_res)
+                    cdi_res += repo; lci += exc - repo
+                else:
+                    lci += exc
+            else:
+                deficit = custo - rec; exc_o[m] = 0
+                if lci >= deficit: lci -= deficit
+                elif lci > 0:
+                    deficit -= lci; lci = 0
+                    if cdi_res >= deficit: cdi_res -= deficit
+                    else: saque = deficit - cdi_res; cdi_res = 0
+                else:
+                    if cdi_res >= deficit: cdi_res -= deficit
+                    else: saque = deficit - cdi_res; cdi_res = 0
+            cdi_res = max(0, cdi_res); lci = max(0, lci)
+            if cdi_res > CDI_RES_TETO:
+                lci += cdi_res - CDI_RES_TETO; cdi_res = CDI_RES_TETO
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) - saque
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)
+            saque_o[m] = saque
+        ibkr_o[m] = max(0, bal_ibkr + bal_ouro)
+        cdi_o[m]  = max(0, cdi_res)
+        lci_o[m]  = max(0, lci)
+        fundo_o[m]= max(0, fundo_sar)
+    return ibkr_o, cdi_o, lci_o, fundo_o, saque_o, exc_o
+
+# Simula cenários compostos
+# Ultra pessimista composto: sal=0, casa inteira, occ-30%, val=7%, capex=1.2, delay+6m
+sim_ultra_comp_ibkr, sim_ultra_comp_cdi, sim_ultra_comp_lci, sim_ultra_comp_fundo, _, _ = simulate_comp(
+    sal_val=0, im2_modo='conservador', frac_occ=0.70, im2_delay=6, fator_capex=1.2,
+    im1_modo='conservador', im1_frac_occ=0.70)
+# Otimista composto: sal=16k, 6 suítes +20%, occ+10%, val=15%, capex=1.8
+sim_otim_comp_ibkr, sim_otim_comp_cdi, sim_otim_comp_lci, sim_otim_comp_fundo, _, _ = simulate_comp(
+    sal_val=16_000, im2_modo='otimista', frac_occ=1.10, im2_delay=0, fator_capex=1.8,
+    im1_modo='otimista', im1_frac_occ=1.10)
+def cripto_at(m):
+    # Base: $2.917 × R$5.80 = R$16.919
+    # Aportes: $300/mês de mar/2026 (m=2) a jul/2026 (m=6) = 5 meses
+    # Crescimento: 20% a.a. (conservador para aposta assimétrica — plano 0-10%)
+    # Nota: modelo determinístico; upside real é assimétrico e não modelado linearmente
+    CRIPTO_RATE = 0.20/12
+    base = 16_919
+    if m < 2:
+        return base * ((1 + CRIPTO_RATE)**m)
+    # Acumula aportes até jul/2026 (m=6)
+    aporte_mensal = 300 * 5.80  # USD 300 × câmbio
+    bal = base * ((1 + CRIPTO_RATE)**2)
+    for i in range(2, m+1):
+        bal = bal * (1 + CRIPTO_RATE)
+        if i <= 6:
+            bal += aporte_mensal
+    return bal
+
+def im1_mkt(m,r=0.10):
+    # Terreno: 486,41m² × R$280/m² = R$136.195
+    # CAPEX R$170k × 1,5 (tripartite base) = R$255k → entrada R$391k
+    if m < IM1_START:
+        return 136_195
+    return (136_195 + 170_000*FATOR_CAPEX)*((1+r/12)**(m-IM1_START))
+
+def im2_mkt(m,r=0.10):
+    # Terreno 660m² × R$1.200/m² × 66% = R$523k
+    # CAPEX Casa 3 Penas R$700k × 1,5 × 66% = R$693k → total R$1.216k
+    if m < IM2_START:
+        return 523_000
+    return (523_000 + 700_000*FATOR_CAPEX*SPE)*((1+r/12)**(m-IM2_START))
+
+# ── SIMULAÇÃO POR CENÁRIO SALARIAL ────────────────────────────────────────────
+def simulate(sal_val):
+    bal_ibkr = 10594 * CAMBIO * (1 - OURO_FRAC)
+    bal_ouro  = 10594 * CAMBIO * OURO_FRAC
+    cdi_res = 105_585 + 7_562
+    lci     = 0.0
+    fundo_sar = 0.0   # reserva SAR em BRL
+    ibkr_o = {}; cdi_o = {}; lci_o = {}; fundo_o = {}; saque_o = {}; exc_o = {}
+    for m in range(N_MONTHS):
+        rim = renda_total_im(m)
+        if m < MIGRATE_M:
+            sal_m = SAL_SAR * (1.04 ** (m // 12)) if m > 0 else SAL_SAR
+            ibkr_teto = IBKR_TETO_USD * (1.04 ** (m // 12))
+            travel_extra = TRAVEL_USD if m in TRAVEL_MESES else 0.0
+            excedente_usd = max(0, (sal_m - CUSTO_SAR) / USD_SAR - ibkr_teto)
+            # Fase 1: só Im1 entra no fluxo Brasil — Im2 em carência CEF
+            rim_f1 = renda_liq_im1(m) if m >= IM1_START else 0
+            excedente_brl = excedente_usd * CAMBIO + rim_f1
+            # Parcela sócio reduz excedente enviado ao Brasil
+            excedente_brl = max(0, excedente_brl - SOCIO_PAGAMENTOS.get(m, 0))
+            # Roteamento: CDI_res até teto → fundo SAR
+            # Roteamento: CDI_res até teto → fundo SAR até R$120k → LCI
+            if cdi_res < CDI_RES_TETO:
+                para_cdi = min(excedente_brl, CDI_RES_TETO - cdi_res)
+                resto = excedente_brl - para_cdi
+                cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12) + para_cdi
+            else:
+                resto = excedente_brl
+                cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12)
+            fundo_sar = fundo_sar*(1+SABB_RATE)
+            if fundo_sar > FUNDO_SAR_TETO_BRL:
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12) + (fundo_sar - FUNDO_SAR_TETO_BRL) + resto
+                fundo_sar = FUNDO_SAR_TETO_BRL
+            elif fundo_sar + resto <= FUNDO_SAR_TETO_BRL:
+                fundo_sar += resto
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            else:
+                para_fundo = FUNDO_SAR_TETO_BRL - fundo_sar
+                fundo_sar = FUNDO_SAR_TETO_BRL
+                lci = lci*(1+CDI*CDI_LIQ_FATOR/12) + (resto - para_fundo)
+            if cdi_res > CDI_RES_TETO:
+                lci += cdi_res - CDI_RES_TETO; cdi_res = CDI_RES_TETO
+            aporte_ibkr = ibkr_teto + travel_extra
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) + aporte_ibkr*(1-OURO_FRAC)*CAMBIO
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12) + aporte_ibkr*OURO_FRAC*CAMBIO
+        elif m == MIGRATE_M:
+            sav_pen = savings_raw(MIGRATE_M) + pension_raw(MIGRATE_M)
+            # fundo SAR convertido a USD → IBKR junto com Savings+Pension
+            total_migracao = sav_pen + fundo_sar
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) + total_migracao*(1-OURO_FRAC)
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)  + total_migracao*OURO_FRAC
+            cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12) + renda_liq_im1(m)
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            fundo_sar = 0.0
+        elif m < TRANSITION_M:
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12)
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)
+            cdi_res = cdi_res*(1+CDI*CDI_LIQ_FATOR/12)
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+        else:
+            m_ret = m - TRANSITION_M
+            custo = custo_vida(m) + plano_saude(m_ret) + MANUT_MES
+            sal = sal_val if m >= SALARY_M else 0
+            rec = rim + sal
+            cdi_res = cdi_res*(1+SELIC_LIQ/12)
+            lci     = lci*(1+CDI*CDI_LIQ_FATOR/12)
+            saque = 0
+            if rec >= custo:
+                exc = rec - custo; exc_o[m] = exc
+                if cdi_res < CDI_RES_TETO:
+                    repo = min(exc, CDI_RES_TETO - cdi_res)
+                    cdi_res += repo; lci += exc - repo
+                else:
+                    lci += exc
+            else:
+                deficit = custo - rec; exc_o[m] = 0
+                if lci >= deficit: lci -= deficit
+                elif lci > 0:
+                    deficit -= lci; lci = 0
+                    if cdi_res >= deficit: cdi_res -= deficit
+                    else: saque = deficit - cdi_res; cdi_res = 0
+                else:
+                    if cdi_res >= deficit: cdi_res -= deficit
+                    else: saque = deficit - cdi_res; cdi_res = 0
+            cdi_res = max(0, cdi_res); lci = max(0, lci)
+            if cdi_res > CDI_RES_TETO:
+                lci += cdi_res - CDI_RES_TETO; cdi_res = CDI_RES_TETO
+            bal_ibkr = bal_ibkr*(1+IBKR_RATE/12) - saque
+            bal_ouro  = bal_ouro *(1+OURO_RATE/12)
+            saque_o[m] = saque
+        ibkr_o[m] = max(0, bal_ibkr + bal_ouro)
+        cdi_o[m]  = max(0, cdi_res)
+        lci_o[m]  = max(0, lci)
+        fundo_o[m]= max(0, fundo_sar)
+    return ibkr_o, cdi_o, lci_o, fundo_o, saque_o, exc_o
+
+# Simula todos os cenários
+sims={}
+for key,sc in SALARY_SCENARIOS.items():
+    ib,cd,lc,fs,sq,ex=simulate(sc['sal'])
+    sims[key]={'ibkr':ib,'cdi':cd,'lci':lc,'fundo':fs,'saque':sq,'exc':ex}
+
+# Referência: cenário otimista para gráficos base
+ref=sims['otim']
+
+COLORS_ASSET={'ibkr':'#185FA5','savings':'#1D9E75','pension':'#9FE1CB',
+              'im1':'#BA7517','im2':'#EF9F27','cripto':'#7F77DD',
+              'cdi':'#E24B4A','lci':'#F28B82','fundo':'#FAC775'}
+
+def total_pat(m,sim_key='otim',r=0.10):
+    ib=sims[sim_key]['ibkr'][m]/1e6
+    sav=savings_raw(m)/1e6 if m<MIGRATE_M else 0
+    pen=pension_raw(m)/1e6 if m<MIGRATE_M else 0
+    cdi=sims[sim_key]['cdi'][m]/1e6
+    lci=sims[sim_key]['lci'].get(m,0)/1e6
+    fundo=sims[sim_key]['fundo'].get(m,0)/1e6
+    return ib+sav+pen+im1_mkt(m,r)/1e6+im2_mkt(m,r)/1e6+cripto_at(m)/1e6+cdi+lci+fundo
+
+points=list(range(0,N_MONTHS,4))
+labels=[mlabel(m) for m in points]
+x=np.arange(len(points))
+trans_idx  =next(i for i,m in enumerate(points) if m>=TRANSITION_M)
+migrate_idx=next(i for i,m in enumerate(points) if m>=MIGRATE_M)
+salary_idx =next(i for i,m in enumerate(points) if m>=SALARY_M)
+
+def sax(ax,lrot=35,fs=7):
+    ax.grid(axis='y',color='#D3D1C7',lw=0.5,zorder=0)
+    for s in ['top','right']: ax.spines[s].set_visible(False)
+    ax.spines['left'].set_color('#D3D1C7'); ax.spines['bottom'].set_color('#D3D1C7')
+    ax.set_xticks(x); ax.set_xticklabels(labels,rotation=lrot,ha='right',fontsize=fs)
+
+def phase_lines(ax,ymax):
+    ax.axvline(x=migrate_idx-0.5,color='#1D9E75',lw=1,ls=':',alpha=0.7,zorder=4)
+    ax.text(migrate_idx-0.3,ymax*0.82,'KAUST→IBKR\nMar/2029',fontsize=6,color='#1D9E75',va='top')
+    ax.axvline(x=trans_idx-0.5,color='#E24B4A',lw=1.2,ls='--',alpha=0.8,zorder=4)
+    ax.text(trans_idx-0.3,ymax*0.96,'Fase 2\nAbr/2029',fontsize=6.5,color='#E24B4A',va='top',fontweight='bold')
+    ax.axvline(x=salary_idx-0.5,color='#7F77DD',lw=1,ls='--',alpha=0.7,zorder=4)
+    ax.text(salary_idx-0.3,ymax*0.68,'Salário\nDez/2029',fontsize=6,color='#7F77DD',va='top')
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 1A/1B — Barras empilhadas (ultra pessimista e otimista)
+# FIG 1C — 4 cenários CDI
+# ══════════════════════════════════════════════════════════════════════════════
+def make_bar_chart(sim_key, title_suffix, color_title,
+                   ibkr_override=None, cdi_override=None,
+                   val_rate=0.10, fator_cap=1.5, im2_modo='base',
+                   frac_occ=1.0, im2_delay=0):
+    """
+    ibkr_override, cdi_override: dicts {m: valor} para cenários compostos.
+    val_rate: taxa de valorização dos imóveis para este cenário.
+    """
+    fig,ax=plt.subplots(figsize=(12,5.5))
+    fig.patch.set_facecolor('white'); ax.set_facecolor('#FAFAFA')
+    bottom=np.zeros(len(points))
+
+    def get_ibkr(m):
+        if ibkr_override: return ibkr_override.get(m, sims[sim_key]['ibkr'][m])
+        return sims[sim_key]['ibkr'][m]
+    def get_cdi(m):
+        if cdi_override: return cdi_override.get(m, sims[sim_key]['cdi'][m])
+        return sims[sim_key]['cdi'][m]
+    def get_lci(m):
+        if cdi_override: return 0  # compostos: LCI inclusa no cdi_override
+        return sims[sim_key]['lci'].get(m, 0)
+    def get_fundo(m):
+        return sims[sim_key]['fundo'].get(m, 0)
+    def get_im1(m): return im1_mkt_param(m, fator=fator_cap, r=val_rate)
+    def get_im2(m):
+        m_ef = m - im2_delay
+        if m_ef < IM2_START: return 523_000
+        return (523_000 + 700_000*fator_cap*SPE)*((1+val_rate/12)**(m_ef-IM2_START))
+
+    bars_def=[
+        ('cdi',    lambda m,k: get_cdi(m)/1e6,                           'CDI Res. Brasil'),
+        ('lci',    lambda m,k: get_lci(m)/1e6,                           'LCI/RF Brasil'),
+        ('cripto', lambda m,k: cripto_at(m)/1e6,                         'Cripto'),
+        ('im2',    lambda m,k: get_im2(m)/1e6,                           'Imóvel 2 (66%)'),
+        ('im1',    lambda m,k: get_im1(m)/1e6,                           'Imóvel 1 (100%)'),
+        ('fundo',  lambda m,k: get_fundo(m)/1e6,                         'Fundo Reserva SAR'),
+        ('pension',lambda m,k: pension_raw(m)/1e6 if m<MIGRATE_M else 0, 'KAUST Pension'),
+        ('savings',lambda m,k: savings_raw(m)/1e6 if m<MIGRATE_M else 0, 'KAUST Savings'),
+        ('ibkr',   lambda m,k: get_ibkr(m)/1e6,                         'IBKR+Ouro'),
+    ]
+    for key,fn,lbl in bars_def:
+        vals=[fn(m,sim_key) for m in points]
+        ax.bar(x,vals,bottom=bottom,color=COLORS_ASSET[key],label=lbl,width=0.72,zorder=3)
+        bottom+=np.array(vals)
+    totals=[get_ibkr(m)/1e6+savings_raw(m)/1e6*(1 if m<MIGRATE_M else 0)+
+            pension_raw(m)/1e6*(1 if m<MIGRATE_M else 0)+
+            get_im1(m)/1e6+get_im2(m)/1e6+cripto_at(m)/1e6+
+            get_cdi(m)/1e6+get_lci(m)/1e6+get_fundo(m)/1e6
+            for m in points]
+    ax.plot(x,totals,color='#2C2C2A',lw=2,marker='o',ms=3,zorder=5,label='Total')
+    ymax = 10.0  # escala fixa Master — máximo cenário otimista composto
+    ax.set_ylim(0, ymax)
+    phase_lines(ax,ymax)
+    handles=[mpatches.Patch(color=COLORS_ASSET[k],label=l) for k,_,l in bars_def]
+    handles.append(plt.Line2D([0],[0],color='#2C2C2A',lw=2,marker='o',ms=4,label='Total'))
+    ax.legend(handles=handles,loc='upper left',fontsize=7,framealpha=0.85,edgecolor='#D3D1C7',ncol=2)
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.1f}M'))
+    ax.set_ylabel('R$ Milhões',fontsize=9)
+    ax.set_title(f'Evolução patrimonial jan/2026–dez/2032 | {title_suffix}',
+                 fontsize=10,fontweight='bold',color=color_title,pad=8)
+    sax(ax); plt.tight_layout()
+    buf=io.BytesIO(); fig.savefig(buf,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+    buf.seek(0); plt.close()
+    return buf
+
+buf1a=make_bar_chart('ultra',
+    'Ultra pessimista composto | Sal R$0 · casa inteira · occ −30% · val 7% · CAPEX 1,2× · atraso +6m',
+    '#E24B4A',
+    ibkr_override=sim_ultra_comp_ibkr, cdi_override=sim_ultra_comp_cdi,
+    val_rate=0.07, fator_cap=1.2, im2_modo='conservador', frac_occ=0.70, im2_delay=6)
+
+buf1b=make_bar_chart('otim',
+    'Otimista composto | Sal R$16k · 6 suítes +20% · occ +10% · val 15% · CAPEX 1,8×',
+    '#185FA5',
+    ibkr_override=sim_otim_comp_ibkr, cdi_override=sim_otim_comp_cdi,
+    val_rate=0.15, fator_cap=1.8, im2_modo='otimista', frac_occ=1.10, im2_delay=0)
+
+fig1c,ax1c=plt.subplots(figsize=(12,5))
+fig1c.patch.set_facecolor('white'); ax1c.set_facecolor('#FAFAFA')
+for key,sc in SALARY_SCENARIOS.items():
+    # Ultra pessimista usa dados compostos (renda menor, val 7%)
+    if key == 'ultra':
+        cdi_vals = [sim_ultra_comp_cdi.get(m, 0)/1000 for m in points]
+    else:
+        cdi_vals=[(sims[key]['cdi'][m]+sims[key]['lci'][m])/1000 for m in points]
+    lbl = sc['label'].replace('\n',' ')
+    if key == 'ultra': lbl += ' (composto)'
+    ax1c.plot(x,cdi_vals,color=sc['color'],lw=2.5,marker='o',ms=3.5, label=lbl,zorder=3)
+ax1c.axvline(x=salary_idx-0.5,color='#7F77DD',lw=1.2,ls='--',alpha=0.8,zorder=4)
+max_cdi=max(sims['otim']['cdi'][m] for m in points)/1000
+ax1c.text(salary_idx-0.3,max_cdi*0.90,'Divergência\nDez/2029\n(salário entra)',fontsize=7.5,color='#7F77DD',va='top',fontweight='bold')
+ax1c.axvline(x=trans_idx-0.5,color='#E24B4A',lw=1,ls='--',alpha=0.6,zorder=4)
+ax1c.text(trans_idx-0.3,max_cdi*0.72,'Retorno\nBrasil\nAbr/2029',fontsize=6.5,color='#E24B4A',va='top')
+ax1c.text(trans_idx//2,max_cdi*0.15,'Linha única (todos os cenários iguais na Fase 1)',
+          fontsize=7.5,color='#888780',ha='center',style='italic')
+ax1c.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.0f}k'))
+ax1c.set_ylabel('Reserva LCI/RF (R$ mil)',fontsize=9)
+ax1c.legend(fontsize=8.5,framealpha=0.85,edgecolor='#D3D1C7',loc='upper left')
+ax1c.set_title('Acumulação da reserva LCI/RF por cenário salarial\n'
+               'Fase 1: renda imoveis → LCI igual em todos | Fase 2: diverge conforme salário no Brasil\n'
+               'Ultra pessimista: cenário composto (Im.2 casa inteira, val 7%, CAPEX 1,2x)',
+               fontsize=9.5,fontweight='bold',color='#2C2C2A',pad=8)
+sax(ax1c); plt.tight_layout()
+buf1c=io.BytesIO(); fig1c.savefig(buf1c,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf1c.seek(0); plt.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 2 — Cenários imobiliários (patrimônio total por valorização)
+# ══════════════════════════════════════════════════════════════════════════════
+SCEN_IMOV={
+    'piso':       {'rate':0.04,'color':'#888780','label':'Piso 4% (estagnação)'},
+    'conservador':{'rate':0.07,'color':'#E24B4A','label':'Conservador 7% (tripartite)'},
+    'moderado':   {'rate':0.10,'color':'#1D9E75','label':'Base 10% (tripartite)'},
+    'otimista':   {'rate':0.15,'color':'#BA7517','label':'Otimista 15% (tripartite)'}}
+
+fig2,ax2=plt.subplots(figsize=(12,4.5)); fig2.patch.set_facecolor('white'); ax2.set_facecolor('#FAFAFA')
+for key,sc in SCEN_IMOV.items():
+    tots=[total_pat(m,'otim',sc['rate']) for m in points]
+    ax2.plot(x,tots,color=sc['color'],lw=2.5,marker='o',ms=3.5,label=sc['label'],zorder=3)
+ymax2=max(total_pat(m,'otim',0.15) for m in points)*1.06
+phase_lines(ax2,ymax2)
+ax2.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.1f}M'))
+ax2.set_ylabel('R$ Milhões',fontsize=9); ax2.legend(fontsize=9,framealpha=0.85,edgecolor='#D3D1C7')
+ax2.set_title('Patrimônio total por cenário de valorização imobiliária (4%/7%/10%/15% a.a.)\nTripartite: conservador 7% | base 10% | otimista 15% | Nota: cenários referem-se exclusivamente ao valor de mercado dos imóveis físicos',
+              fontsize=9.5,fontweight='bold',color='#2C2C2A',pad=8)
+sax(ax2); plt.tight_layout()
+buf2=io.BytesIO(); fig2.savefig(buf2,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf2.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 2B — Maturação Imóvel 1 (NOVO — benchmark Airbnb Corumbau)
+# ══════════════════════════════════════════════════════════════════════════════
+months_im1=[m for m in range(N_MONTHS) if m>=IM1_START]
+x_im1=np.arange(len(months_im1)); labels_im1=[mlabel(m) for m in months_im1]
+fig2b,ax2b=plt.subplots(figsize=(12,4)); fig2b.patch.set_facecolor('white'); ax2b.set_facecolor('#FAFAFA')
+# 3 cenários de renda
+renda_im1_cons=[renda_liq_im1(m,'conservador')/1000 for m in months_im1]
+renda_im1_base=[renda_liq_im1(m,'base')/1000 for m in months_im1]
+renda_im1_otim=[renda_liq_im1(m,'otimista')/1000 for m in months_im1]
+ax2b.fill_between(x_im1,renda_im1_cons,renda_im1_otim,alpha=0.12,color='#1D9E75')
+ax2b.plot(x_im1,renda_im1_cons,color='#E24B4A',lw=1.5,ls='--',label='Conservador (146n, compressão ano 3)')
+ax2b.plot(x_im1,renda_im1_base,color='#1D9E75',lw=2.5,label='Base (182n, tickets intermediários)')
+ax2b.plot(x_im1,renda_im1_otim,color='#185FA5',lw=1.5,ls='--',label='Otimista (209n, tickets benchmarking)')
+# Referência flat v4
+flat_ref=[6633*((1+IPCA/12)**(m-IM1_START))/1000 for m in months_im1]
+ax2b.plot(x_im1,flat_ref,color='#D3D1C7',lw=1.5,ls=':',label='Referência flat v4 (R$6.633+IPCA)')
+# Maturação marker
+mat_end_base = 8  # meses
+if mat_end_base < len(x_im1):
+    ax2b.axvline(mat_end_base, color='#EF9F27', lw=1, ls='--', alpha=0.6)
+    ax2b.text(mat_end_base+0.5, max(renda_im1_otim[:20])*0.95, 'Pleno\n(base)', fontsize=7, color='#EF9F27')
+ax2b.set_xticks(x_im1[::3]); ax2b.set_xticklabels(labels_im1[::3],rotation=35,ha='right',fontsize=7)
+ax2b.set_ylabel('Renda líquida R$k/mês',fontsize=9)
+for s in ['top','right']: ax2b.spines[s].set_visible(False)
+ax2b.spines['left'].set_color('#D3D1C7'); ax2b.spines['bottom'].set_color('#D3D1C7')
+ax2b.grid(axis='y',color='#D3D1C7',lw=0.5,zorder=0)
+ax2b.legend(fontsize=7.5,framealpha=0.85,edgecolor='#D3D1C7',loc='upper left')
+ax2b.set_title('Imóvel 1 — Vila Corumbau | 3 cenários de renda (set/2026 → dez/2032)\nBenchmark: 12 comparáveis Airbnb auditados mar/2026 | 75m² 2Q piscina | OPEX 21% gestão própria',fontsize=9.5,fontweight='bold',color='#2C2C2A',pad=8)
+plt.tight_layout()
+buf2b=io.BytesIO(); fig2b.savefig(buf2b,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf2b.seek(0); plt.close()
+
+# FIG 3 — Maturação Imóvel 2
+# ══════════════════════════════════════════════════════════════════════════════
+months_im2=[m for m in range(N_MONTHS) if m>=IM2_START]
+x_im2=np.arange(len(months_im2)); labels_im2=[mlabel(m) for m in months_im2]
+fig3,ax3a=plt.subplots(figsize=(12,4)); fig3.patch.set_facecolor('white'); ax3a.set_facecolor('#FAFAFA')
+ax3b=ax3a.twinx()
+renda_im2_v=[renda_liq_im2(m)/1000 for m in months_im2]
+diarias_v  =[diaria_alta_im2(m) for m in months_im2]
+mandala_ref=[TICK_ALTA_IM2*((1+IPCA/12)**(m-IM2_START)) for m in months_im2]
+ax3a.bar(x_im2,renda_im2_v,color='#EF9F27',alpha=0.75,label='Renda líquida 66% (R$k/mês)',zorder=3)
+ax3b.plot(x_im2,diarias_v,color='#185FA5',lw=2,marker='o',ms=2.5,label='Diária alta c/ maturação (R$/noite)',zorder=4)
+ax3b.plot(x_im2,mandala_ref,color='#D3D1C7',lw=1.5,ls='--',label='Referência plena R$1.300 (Mandala/Budião)',zorder=3)
+for s,e,l,c in [(0,11,'-30%','#E24B4A'),(12,23,'-15%','#EF9F27'),(24,len(months_im2)-1,'Pleno','#185FA5')]:
+    if s<len(x_im2): ax3a.axvspan(s-0.4,min(e,len(x_im2)-1)+0.4,alpha=0.06,color=c); ax3a.text((s+min(e,len(x_im2)-1))/2,max(renda_im2_v)*0.93,l,ha='center',fontsize=7.5,color=c,fontweight='bold')
+ax3a.set_xticks(x_im2[::3]); ax3a.set_xticklabels(labels_im2[::3],rotation=35,ha='right',fontsize=7)
+ax3a.set_ylabel('Renda líquida R$k/mês',fontsize=9); ax3b.set_ylabel('Diária R$/noite',fontsize=9)
+for s in ['top']: ax3a.spines[s].set_visible(False); ax3b.spines['top'].set_visible(False)
+ax3a.spines['left'].set_color('#D3D1C7'); ax3a.spines['bottom'].set_color('#D3D1C7')
+ax3a.grid(axis='y',color='#D3D1C7',lw=0.5,zorder=0)
+l1,lb1=ax3a.get_legend_handles_labels(); l2,lb2=ax3b.get_legend_handles_labels()
+ax3a.legend(l1+l2,lb1+lb2,fontsize=7.5,framealpha=0.85,edgecolor='#D3D1C7',loc='upper left')
+ax3a.set_title('Imóvel 2 — Ponta do Corumbau | Curva de maturação (out/2027 → regime pleno out/2029)\nBenchmark: Casa Mandala + Vila Budião auditados mar/2026 | 6 suítes | 181 noites/ano',fontsize=9.5,fontweight='bold',color='#2C2C2A',pad=8)
+plt.tight_layout()
+buf3=io.BytesIO(); fig3.savefig(buf3,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf3.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 4 — Monte Carlo
+# ══════════════════════════════════════════════════════════════════════════════
+N_SIM=5000; mc_ibkr=[]; mc_total=[]; mc_renda=[]
+for _ in range(N_SIM):
+    ibkr_r =np.clip(np.random.normal(0.08,0.12),-0.15,0.25)
+    ipca_r =np.clip(np.random.normal(0.045,0.015),0.01,0.15)
+    cam_r  =max(3.5,np.random.normal(5.80,0.80))
+    occ_r  =np.clip(np.random.normal(1.0,0.15),0.5,1.5)
+    fcap_r =np.clip(np.random.normal(1.5,0.2),1.1,2.0)   # fator CAPEX tripartite
+    val_r  =np.clip(np.random.normal(0.10,0.03),0.05,0.18) # valorização imóveis
+    sal_r  =np.random.binomial(1,0.85)*max(8000,np.random.normal(14000,3000))
+    bal_ibkr=10594*cam_r*(1-OURO_FRAC); bal_ouro=10594*cam_r*OURO_FRAC; cdi=0
+    for m in range(MIGRATE_M+1):
+        rim1_mc = renda_liq_im1(m, 'base', occ_r)
+        rim2_mc = renda_liq_im2(m) * occ_r if m >= IM2_START else 0
+        rim = rim1_mc + rim2_mc
+        if m<MIGRATE_M:
+            bal_ibkr=bal_ibkr*(1+ibkr_r/12)+2800*cam_r*(1-OURO_FRAC)
+            bal_ouro =bal_ouro *(1+OURO_RATE/12)+2800*cam_r*OURO_FRAC
+            cdi=cdi*(1+CDI*CDI_LIQ_FATOR/12)+(rim if m>=IM1_START else 0)
+        else:
+            sp=(savings_raw(MIGRATE_M)+pension_raw(MIGRATE_M))*(cam_r/CAMBIO)
+            bal_ibkr=bal_ibkr*(1+ibkr_r/12)+2800*cam_r*(1-OURO_FRAC)+sp*(1-OURO_FRAC)
+            bal_ouro =bal_ouro *(1+OURO_RATE/12)+2800*cam_r*OURO_FRAC+sp*OURO_FRAC
+            cdi=cdi*(1+CDI*CDI_LIQ_FATOR/12)+rim
+    bal_tot=bal_ibkr+bal_ouro
+    im1_v=(136_195+170_000*fcap_r)*((1+val_r/12)**MIGRATE_M)
+    im2_v=(523_000+700_000*fcap_r*SPE)*((1+val_r/12)**17)
+    mc_ibkr.append(bal_tot/1e6)
+    mc_total.append((bal_tot+im1_v+im2_v+cripto_at(MIGRATE_M)+cdi)/1e6)
+    rim39=renda_liq_im1(TRANSITION_M,'base',occ_r)+renda_liq_im2(TRANSITION_M)*occ_r; ret=bal_tot*0.04/12
+    mc_renda.append((rim39+ret)/1000)
+
+mc_ibkr=np.array(mc_ibkr); mc_total=np.array(mc_total); mc_renda=np.array(mc_renda)
+fig4,axes4=plt.subplots(1,3,figsize=(13,4.5)); fig4.patch.set_facecolor('white')
+p_vals={}
+def plot_hist(ax,data,title,color,unit='R$',suf='M'):
+    ax.set_facecolor('#FAFAFA')
+    p10,p50,p90=np.percentile(data,[10,50,90])
+    n,bins,_=ax.hist(data,bins=55,color=color,alpha=0.7,edgecolor='none',zorder=3)
+    ymax=n.max()
+    for p,lbl,ls,yo in [(p10,'P10','--',0.85),(p50,'P50','-',0.68),(p90,'P90','--',0.52)]:
+        ax.axvline(p,color='#2C2C2A',lw=1.5,ls=ls,zorder=4)
+        ax.text(p,ymax*yo,f'{lbl}\n{unit}{p:.1f}{suf}',fontsize=7.5,ha='center',color='#2C2C2A',fontweight='bold',
+                bbox=dict(boxstyle='round,pad=0.2',facecolor='white',alpha=0.75,edgecolor='none'))
+    for s in ['top','right']: ax.spines[s].set_visible(False)
+    ax.spines['left'].set_color('#D3D1C7'); ax.spines['bottom'].set_color('#D3D1C7')
+    ax.grid(axis='y',color='#D3D1C7',lw=0.5)
+    ax.set_title(title,fontsize=9,fontweight='bold',color='#2C2C2A',pad=6)
+    ax.set_ylabel('Frequência',fontsize=8)
+    return p10,p50,p90
+p10_i,p50_i,p90_i=plot_hist(axes4[0],mc_ibkr,'IBKR consolidado\nmar/2029 (5.000 sim.)','#185FA5')
+p10_t,p50_t,p90_t=plot_hist(axes4[1],mc_total,'Patrimônio total\nmar/2029 (5.000 sim.)','#1D9E75')
+p10_r,p50_r,p90_r=plot_hist(axes4[2],mc_renda,'Renda passiva\nabr/2029 (5.000 sim.)','#EF9F27','R$','k/mês')
+fig4.suptitle('Monte Carlo — 5.000 simulações | ETFs N(8%,12%), IPCA N(4,5%,1,5%), câmbio N(5,80,0,80), ocupação N(100%,15%), CAPEX N(1,5;0,2), val. N(10%;3%), salário Bern(85%)×N(14k;3k)',fontsize=7.5,color='#5F5E5A',y=0.02)
+plt.tight_layout(rect=[0,0.06,1,1])
+buf4=io.BytesIO(); fig4.savefig(buf4,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf4.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 5 — Stress test
+# ══════════════════════════════════════════════════════════════════════════════
+stress_sc={'Base (Plano Exec.)':     {'ibkr_r':0.08,'ipca':0.045,'cambio':5.80,'occ':1.0, 'color':'#185FA5','lw':2.5,'ls':'-'},
+           'Stress Moderado':          {'ibkr_r':0.06,'ipca':0.060,'cambio':5.20,'occ':0.85,'color':'#EF9F27','lw':2.5,'ls':'-'},
+           'Stress Severo':            {'ibkr_r':0.04,'ipca':0.080,'cambio':4.80,'occ':0.80,'color':'#E24B4A','lw':2.5,'ls':'-'},
+           'Ultra Pessimista Composto':{'ibkr_r':0.04,'ipca':0.080,'cambio':4.80,'occ':0.50,'color':'#7F1D1D','lw':2.0,'ls':'--'},
+           'Otimista Composto':        {'ibkr_r':0.10,'ipca':0.035,'cambio':6.50,'occ':1.15,'color':'#14532D','lw':2.0,'ls':'--'}}
+fig5,ax5=plt.subplots(figsize=(13,5)); fig5.patch.set_facecolor('white'); ax5.set_facecolor('#FAFAFA')
+for lbl,p in stress_sc.items():
+    is_ultra = 'Ultra' in lbl
+    is_otim  = 'Otimista Composto' in lbl
+    sal_sc   = 0 if is_ultra else (16_000 if is_otim else 14_000)
+    val_sc   = 0.07 if is_ultra else (0.15 if is_otim else 0.10)
+    fcap_sc  = 1.2  if is_ultra else (1.8  if is_otim else 1.5)
+    im2_modo_sc = 'conservador' if is_ultra else ('otimista' if is_otim else 'base')
+    bal_ibkr=10594*p['cambio']*(1-OURO_FRAC)
+    bal_ouro =10594*p['cambio']*OURO_FRAC
+    cdi=0; tots=[]
+    for m in range(N_MONTHS):
+        rim1 = renda_liq_im1(m)
+        rim2 = renda_im2_param(m, im2_modo_sc, p['occ']) if not is_ultra else \
+               renda_im2_param(m-6, im2_modo_sc, p['occ']) if m>=IM2_START+6 else 0
+        rim  = (rim1 + rim2) * (1.0 if not is_ultra else 1.0)
+        if m<MIGRATE_M:
+            bal_ibkr=bal_ibkr*(1+p['ibkr_r']/12)+2800*p['cambio']*(1-OURO_FRAC)
+            bal_ouro =bal_ouro *(1+OURO_RATE/12) +2800*p['cambio']*OURO_FRAC
+            cdi=cdi*(1+CDI*CDI_LIQ_FATOR/12)+(rim if m>=IM1_START else 0)
+        elif m==MIGRATE_M:
+            sp=(savings_raw(m)+pension_raw(m))*(p['cambio']/CAMBIO)
+            bal_ibkr=bal_ibkr*(1+p['ibkr_r']/12)+2800*p['cambio']*(1-OURO_FRAC)+sp*(1-OURO_FRAC)
+            bal_ouro =bal_ouro *(1+OURO_RATE/12) +2800*p['cambio']*OURO_FRAC    +sp*OURO_FRAC
+            cdi=cdi*(1+CDI*CDI_LIQ_FATOR/12)+rim
+        elif m<TRANSITION_M:
+            bal_ibkr=bal_ibkr*(1+p['ibkr_r']/12); bal_ouro=bal_ouro*(1+OURO_RATE/12)
+            cdi=cdi*(1+CDI*CDI_LIQ_FATOR/12)
+        else:
+            m_ret=m-TRANSITION_M
+            custo=custo_vida(m)+plano_saude(m_ret)+MANUT_MES
+            sal=sal_sc if m>=SALARY_M else 0
+            rec=rim+sal; cdi=cdi*(1+SELIC_LIQ/12)
+            if rec>=custo: cdi+=rec-custo
+            else:
+                d=custo-rec
+                if cdi>=d: cdi-=d
+                else: cdi=0
+            bal_ibkr=bal_ibkr*(1+p['ibkr_r']/12); bal_ouro=bal_ouro*(1+OURO_RATE/12)
+        if m in points:
+            sav=savings_raw(m)*(p['cambio']/CAMBIO)/1e6 if m<MIGRATE_M else 0
+            pen=pension_raw(m)*(p['cambio']/CAMBIO)/1e6 if m<MIGRATE_M else 0
+            im1v=im1_mkt_param(m,fator=fcap_sc,r=val_sc)/1e6
+            im2v=im2_mkt_param(m,fator=fcap_sc,r=val_sc)/1e6
+            tots.append((bal_ibkr+bal_ouro)/1e6+sav+pen+im1v+im2v+cripto_at(m)/1e6+cdi/1e6)
+    ax5.plot(x,tots,color=p['color'],lw=p['lw'],ls=p['ls'],marker='o',ms=3,label=lbl,zorder=3)
+phase_lines(ax5,max(total_pat(m,'otim') for m in points)*1.06)
+ax5.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.1f}M'))
+ax5.set_ylabel('R$ Milhões',fontsize=9)
+ax5.legend(fontsize=8,framealpha=0.85,edgecolor='#D3D1C7',ncol=2)
+ax5.set_title('Stress test — 5 cenarios | Solido = base/moderado/severo | Tracejado = compostos extremos\n'
+             'Ultra pessimista: sal R0·casa inteira·val 7pct·CAPEX 1,2x·cambio 4,80·occ 50pct | '
+             'Otimista: sal R16k·6 suites·val 15pct·CAPEX 1,8x',
+             fontsize=9,fontweight='bold',color='#2C2C2A',pad=8)
+sax(ax5); plt.tight_layout()
+buf5=io.BytesIO(); fig5.savefig(buf5,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf5.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 5B — Cisne Negro: 6 meses (operacional) e 12 meses (pandemia)
+# Calcula CDI residual após N meses sem qualquer renda imobiliária
+# Referência: jan/2030 (10 meses após retorno, regime pleno)
+# ══════════════════════════════════════════════════════════════════════════════
+def simular_cisne_negro(n_meses, m_inicio=50):
+    """CDI residual após n_meses sem renda. m_inicio=50 = jan/2030."""
+    cdi_ini = sims['otim']['cdi'][m_inicio]
+    ibkr_ini = sims['otim']['ibkr'][m_inicio]
+    cdi = cdi_ini
+    for i in range(n_meses):
+        m_abs = m_inicio + i
+        m_ret = m_abs - TRANSITION_M
+        custo = custo_vida(m_abs) + plano_saude(m_ret) + MANUT_MES
+        ibkr_renda = ibkr_ini * 0.04 / 12   # renda passiva IBKR 4%
+        deficit = custo - ibkr_renda
+        cdi = cdi * (1 + SELIC_LIQ/12) - max(0, deficit)
+        if cdi < 0: cdi = 0
+    return cdi_ini, cdi
+
+cdi_ini_cn, cdi_6m  = simular_cisne_negro(6)
+_,           cdi_12m = simular_cisne_negro(12)
+
+fig5b, ax5b = plt.subplots(figsize=(10,4)); fig5b.patch.set_facecolor('white'); ax5b.set_facecolor('#FAFAFA')
+cenarios_cn = ['Base\n(sem cisne)', 'Stress 6m\n(operacional)', 'Pandemia 12m']
+valores_cn  = [cdi_ini_cn, cdi_6m, cdi_12m]
+cores_cn    = ['#185FA5', '#EF9F27', '#E24B4A']
+bars_cn = ax5b.bar(cenarios_cn, [v/1000 for v in valores_cn], color=cores_cn, width=0.5, alpha=0.85, zorder=3)
+for bar, v in zip(bars_cn, valores_cn):
+    ax5b.text(bar.get_x()+bar.get_width()/2, bar.get_height()+8,
+              f'R${v/1000:.0f}k', ha='center', fontsize=10, fontweight='bold', color='#2C2C2A')
+    if v > 0:
+        ax5b.text(bar.get_x()+bar.get_width()/2, bar.get_height()/2,
+                  '✓ Cobre', ha='center', fontsize=9, color='white', fontweight='bold')
+ax5b.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.0f}k'))
+ax5b.set_ylabel('Reserva LCI/RF residual (R$ mil)', fontsize=9)
+ax5b.set_title('Cisne Negro — CDI residual após interrupção total de renda | Referência: jan/2030\n'
+               'Custo cobre: vida + saúde ANS + manutenção | IBKR gera renda 4% passiva durante o período',
+               fontsize=9.5, fontweight='bold', color='#2C2C2A', pad=8)
+for s in ['top','right']: ax5b.spines[s].set_visible(False)
+ax5b.spines['left'].set_color('#D3D1C7'); ax5b.spines['bottom'].set_color('#D3D1C7')
+ax5b.grid(axis='y', color='#D3D1C7', lw=0.5, zorder=0)
+plt.tight_layout()
+buf5b=io.BytesIO(); fig5b.savefig(buf5b,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf5b.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 6 — Sensibilidade (4 tabelas)
+# ══════════════════════════════════════════════════════════════════════════════
+cambio_vals =[4.50,5.00,5.50,5.80,6.50,7.00]
+capex_vals  =[1.0, 1.2, 1.5, 1.8, 2.0, 2.2]   # T1: fator CAPEX
+occ_vals    =[0.70,0.80,0.85,1.00,1.10,1.15]   # T2/T3
+ticket_vals =[0.70,0.80,0.90,1.00,1.10,1.20]   # T3: multiplicador ticket Im.2
+cdi_vals    =[0.08,0.09,0.10,0.105,0.12,0.13]  # T4: CDI bruto
+
+def _sim_base_master(cambio=CAMBIO, ibkr_r=0.08, occ=1.0, ticket=1.0, fator_cap=1.5):
+    """Simulação simplificada para sensibilidade."""
+    bal=10594*cambio; reserva=0
+    for m in range(TRANSITION_M+1):
+        rim=renda_total_im(m)*occ*ticket if m>=IM2_START else renda_liq_im1(m)*occ
+        if m<MIGRATE_M:
+            bal=bal*(1+ibkr_r/12)+IBKR_TETO_USD*cambio
+            reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)+(rim if m>=IM1_START else 0)
+        elif m==MIGRATE_M:
+            bal=bal*(1+ibkr_r/12)+IBKR_TETO_USD*cambio
+            bal+=(savings_raw(m)+pension_raw(m))*(cambio/CAMBIO)
+            reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)+rim
+        else:
+            bal=bal*(1+ibkr_r/12); reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)
+    rim_ret=renda_total_im(TRANSITION_M)*occ*ticket
+    return (rim_ret+bal*0.04/12)/1000
+
+def rp_capex_cambio(fator_cap, cambio):
+    """T1: CAPEX × Câmbio — occ 100%, IBKR 8%"""
+    # CAPEX afeta Im.2 via fator de valorização; câmbio afeta IBKR
+    bal=10594*cambio; reserva=0
+    for m in range(TRANSITION_M+1):
+        rim=renda_total_im(m)  # renda não muda com CAPEX diretamente
+        if m<MIGRATE_M:
+            bal=bal*(1+0.08/12)+IBKR_TETO_USD*cambio
+            reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)+(rim if m>=IM1_START else 0)
+        elif m==MIGRATE_M:
+            bal=bal*(1+0.08/12)+IBKR_TETO_USD*cambio
+            bal+=(savings_raw(m)+pension_raw(m))*(cambio/CAMBIO)
+            reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)+rim
+        else:
+            bal=bal*(1+0.08/12); reserva=reserva*(1+CDI*CDI_LIQ_FATOR/12)
+    # Patrimônio Im.2 afetado pelo fator CAPEX (valor criado)
+    im2_val = im2_mkt_param(TRANSITION_M, fator_cap, 0.10)/1e6
+    pat = (bal + reserva) / 1e6 + im2_val + im1_mkt(TRANSITION_M,0.10)/1e6
+    rim_ret = renda_total_im(TRANSITION_M)
+    return (rim_ret + bal*0.04/12)/1000
+
+def rp_cambio_occ(cambio, occ):
+    """T2: Câmbio × Ocupação"""
+    return _sim_base_master(cambio=cambio, occ=occ)
+
+def rp_ticket_occ(ticket, occ):
+    """T3: Ticket médio × Ocupação — câmbio 5,80, IBKR 8%"""
+    return _sim_base_master(ticket=ticket, occ=occ)
+
+def rp_rim_cdi(rim_mult, cdi_r):
+    """T4: Renda imobiliária × CDI — câmbio 5,80, IBKR 8%"""
+    cdi_liq = cdi_r * CDI_LIQ_FATOR
+    bal=10594*CAMBIO; reserva=0
+    for m in range(TRANSITION_M+1):
+        rim=renda_total_im(m)*rim_mult
+        if m<MIGRATE_M:
+            bal=bal*(1+0.08/12)+IBKR_TETO_USD*CAMBIO
+            reserva=reserva*(1+cdi_liq/12)+(rim if m>=IM1_START else 0)
+        elif m==MIGRATE_M:
+            bal=bal*(1+0.08/12)+IBKR_TETO_USD*CAMBIO
+            bal+=(savings_raw(m)+pension_raw(m))
+            reserva=reserva*(1+cdi_liq/12)+rim
+        else:
+            bal=bal*(1+0.08/12); reserva=reserva*(1+cdi_liq/12)
+    rim_ret=renda_total_im(TRANSITION_M)*rim_mult
+    return (rim_ret+reserva*cdi_liq/12+bal*0.04/12)/1000
+
+rim_vals=[0.60,0.70,0.80,0.90,1.00,1.10]  # multiplicador renda imobiliária T4
+
+def _plot_heatmap(ax, mat, xlabels, ylabels, xlabel, ylabel, title):
+    im=ax.imshow(mat,cmap='RdYlGn',aspect='auto',vmin=mat.min(),vmax=mat.max())
+    ax.set_xticks(range(len(xlabels))); ax.set_xticklabels(xlabels,fontsize=8.5)
+    ax.set_yticks(range(len(ylabels))); ax.set_yticklabels(ylabels,fontsize=8.5)
+    ax.set_xlabel(xlabel,fontsize=9); ax.set_ylabel(ylabel,fontsize=9)
+    ax.set_title(title,fontsize=9,fontweight='bold',color='#2C2C2A')
+    ax.set_facecolor('#FAFAFA')
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            v=mat[i,j]; tc='white' if v<mat.mean() else '#2C2C2A'
+            ax.text(j,i,f'R${v:.1f}k',ha='center',va='center',fontsize=7.5,color=tc,fontweight='bold')
+    plt.colorbar(im,ax=ax,label='R$ mil/mês')
+
+# T1 e T2
+fig6,axes6=plt.subplots(1,2,figsize=(13,5)); fig6.patch.set_facecolor('white')
+mat_t1=np.array([[rp_capex_cambio(f,c) for c in cambio_vals] for f in capex_vals])
+_plot_heatmap(axes6[0],mat_t1,
+    [f'R${c:.2f}' for c in cambio_vals],[f'{f:.1f}×' for f in capex_vals],
+    'Câmbio USD/BRL','Fator CAPEX',
+    'Renda passiva R$k/mês — abr/2029\nSensibilidade: CAPEX × Câmbio')
+mat_t2=np.array([[rp_cambio_occ(c,o) for o in occ_vals] for c in cambio_vals])
+_plot_heatmap(axes6[1],mat_t2,
+    [f'{int(o*100)}%' for o in occ_vals],[f'R${c:.2f}' for c in cambio_vals],
+    'Ocupação imóveis','Câmbio USD/BRL',
+    'Renda passiva R$k/mês — abr/2029\nSensibilidade: Câmbio × Ocupação')
+fig6.suptitle('Sensibilidade 6A — CAPEX×Câmbio | 6B — Câmbio×Ocupação | Renda Passiva Abr/2029',
+              fontsize=10,fontweight='bold',color='#2C2C2A',y=1.01)
+plt.tight_layout()
+buf6=io.BytesIO(); fig6.savefig(buf6,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf6.seek(0); plt.close()
+
+# T3 e T4
+fig6cd,axes6cd=plt.subplots(1,2,figsize=(13,5)); fig6cd.patch.set_facecolor('white')
+mat_t3=np.array([[rp_ticket_occ(t,o) for o in occ_vals] for t in ticket_vals])
+_plot_heatmap(axes6cd[0],mat_t3,
+    [f'{int(o*100)}%' for o in occ_vals],[f'{int(t*100)}%' for t in ticket_vals],
+    'Ocupação imóveis','Ticket médio Im.2',
+    'Renda passiva R$k/mês — abr/2029\nSensibilidade: Ticket médio × Ocupação')
+mat_t4=np.array([[rp_rim_cdi(r,c) for c in cdi_vals] for r in rim_vals])
+_plot_heatmap(axes6cd[1],mat_t4,
+    [f'{c*100:.0f}%' for c in cdi_vals],[f'{int(r*100)}%' for r in rim_vals],
+    'CDI (taxa bruta)','Renda imobiliária',
+    'Renda passiva R$k/mês — abr/2029\nSensibilidade: Renda imobiliária × CDI')
+fig6cd.suptitle('Sensibilidade 6C — Ticket×Ocupação | 6D — Renda imobiliária×CDI | Renda Passiva Abr/2029',
+                fontsize=10,fontweight='bold',color='#2C2C2A',y=1.01)
+plt.tight_layout()
+buf6cd=io.BytesIO(); fig6cd.savefig(buf6cd,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf6cd.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 7 — Cobertura custo de vida
+# ══════════════════════════════════════════════════════════════════════════════
+fig7,ax7=plt.subplots(figsize=(12,4.5)); fig7.patch.set_facecolor('white'); ax7.set_facecolor('#FAFAFA')
+months_all=list(range(N_MONTHS)); x_all=np.arange(N_MONTHS)
+cobert_im=[renda_total_im(m)/custo_vida(m)*100 if m>=TRANSITION_M else 0 for m in months_all]
+cobert_full=[(renda_total_im(m)+sims['otim']['ibkr'][m]*0.04/12)/custo_vida(m)*100 if m>=TRANSITION_M else 0 for m in months_all]
+cobert_stress=[(renda_total_im(m)*0.80)/(custo_vida(m)*1.08/IPCA if False else custo_vida(m)*((1.08/1.045)**((m-2)/12)))*100 if m>=TRANSITION_M else 0 for m in months_all]
+ax7.axhline(100,color='#E24B4A',lw=1.5,ls='--',alpha=0.8,label='100% = equilíbrio',zorder=3)
+ax7.axhline(150,color='#1D9E75',lw=1,ls=':',alpha=0.6,label='150% = conforto',zorder=3)
+ax7.fill_between(x_all,0,[v for v in cobert_im],alpha=0.12,color='#EF9F27',where=[v>0 for v in cobert_im])
+ax7.plot(x_all,cobert_im,color='#EF9F27',lw=2,label='Só imóveis / custo Brasil',zorder=4)
+ax7.plot(x_all,cobert_full,color='#185FA5',lw=2,label='Imóveis + retirada IBKR 4%',zorder=4)
+ax7.plot(x_all,cobert_stress,color='#E24B4A',lw=1.5,ls='--',label='Stress (occ. -20%, IPCA 8%)',zorder=4)
+ax7.axvline(TRANSITION_M-0.5,color='#E24B4A',lw=1.2,ls='--',alpha=0.8,zorder=5)
+ax7.text(TRANSITION_M-0.3,max(cobert_full)*0.96,'Fase 2 — Retorno\nao Brasil Abr/2029',fontsize=7.5,color='#E24B4A',va='top',fontweight='bold')
+ax7.text(2,max(cobert_full)*0.35,'Fase 1: custo em SAR\njá deduzido da poupança\n(não aparece aqui)',fontsize=7.5,color='#888780',style='italic')
+ax7.set_xticks(x_all[::4]); ax7.set_xticklabels([mlabel(m) for m in months_all[::4]],rotation=35,ha='right',fontsize=7)
+ax7.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'{v:.0f}%'))
+ax7.set_ylabel('Cobertura do custo de vida Brasil (%)',fontsize=9)
+ax7.legend(fontsize=8,framealpha=0.85,edgecolor='#D3D1C7')
+ax7.set_title('Cobertura do custo de vida ao longo do tempo (sem salário adicional)\nAntes de abr/2029: custo em SAR — não entra nesta métrica',fontsize=10,fontweight='bold',color='#2C2C2A',pad=8)
+for s in ['top','right']: ax7.spines[s].set_visible(False)
+ax7.spines['left'].set_color('#D3D1C7'); ax7.spines['bottom'].set_color('#D3D1C7')
+ax7.grid(axis='y',color='#D3D1C7',lw=0.5); ax7.set_ylim(0,max(cobert_full)*1.12)
+plt.tight_layout()
+buf7=io.BytesIO(); fig7.savefig(buf7,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf7.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIG 8 — 4 PAINÉIS DE CENÁRIOS SALARIAIS (FASE 2)
+# ══════════════════════════════════════════════════════════════════════════════
+months_f2=list(range(TRANSITION_M,N_MONTHS))
+x_f2=np.arange(len(months_f2)); labels_f2=[mlabel(m) for m in months_f2]
+sal_idx_f2=next(i for i,m in enumerate(months_f2) if m>=SALARY_M)
+
+fig8,axes8=plt.subplots(2,2,figsize=(14,10)); fig8.patch.set_facecolor('white')
+axes8_flat=[axes8[0,0],axes8[0,1],axes8[1,0],axes8[1,1]]
+sc_keys=['ultra','pessim','inter','otim']
+sal_labels=['Sem salario (composto)','R$8k/mes (dez/2029+)','R$12k/mes (dez/2029+)','R$16k/mes (dez/2029+)']
+
+for idx,(ax_p,key,sal_lbl) in enumerate(zip(axes8_flat,sc_keys,sal_labels)):
+    ax_p.set_facecolor('#FAFAFA')
+    sc=SALARY_SCENARIOS[key]
+    # Ultra e otimista usam dados compostos
+    if key == 'ultra':
+        sim = {'ibkr': sim_ultra_comp_ibkr, 'cdi': sim_ultra_comp_cdi}
+        rim_fn = lambda m: (renda_liq_im1(m,'conservador',0.70) + (renda_im2_param(m-6,'conservador',0.70) if m>=IM2_START+6 else 0))/1000
+    elif key == 'otim':
+        sim = {'ibkr': sim_otim_comp_ibkr, 'cdi': sim_otim_comp_cdi}
+        rim_fn = lambda m: (renda_liq_im1(m,'otimista',1.10) + renda_im2_param(m,'otimista',1.10))/1000
+    else:
+        sim = sims[key]
+        rim_fn = lambda m: renda_total_im(m)/1000
+
+    rim_v  = [rim_fn(m) for m in months_f2]
+    sal_v  = [sc['sal']/1000 if m>=SALARY_M else 0 for m in months_f2]
+    # Custo total: vida + saúde + manutenção
+    custo_v= [(custo_vida(m)+plano_saude(m-TRANSITION_M)+MANUT_MES)/1000 for m in months_f2]
+    cdi_v  = [(sim['cdi'].get(m,0)+sim.get('lci',{}).get(m,0))/1000 for m in months_f2]
+
+    ax_p.bar(x_f2,rim_v,color='#EF9F27',alpha=0.85,label='Renda imóveis',zorder=3)
+    if sc['sal']>0:
+        ax_p.bar(x_f2,sal_v,bottom=rim_v,color='#7F77DD',alpha=0.85,
+                 label=f'Salário ({sal_lbl.split("(")[0].strip()})',zorder=3)
+    ax_p.plot(x_f2,custo_v,color='#E24B4A',lw=2,ls='--',marker='o',ms=2.5,
+              label='Custo total (vida+saude+manut.)',zorder=4)
+
+    ax_r=ax_p.twinx()
+    ax_r.plot(x_f2,cdi_v,color='#E24B4A',lw=1.5,alpha=0.6,ls=':',marker='s',ms=2,label='Reserva LCI/RF (R$k)')
+    ax_r.set_ylabel('Reserva LCI/RF (R$k)',fontsize=7.5,color='#E24B4A')
+    ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.0f}k'))
+    ax_r.spines['top'].set_visible(False)
+
+    if sc['sal']>0:
+        ax_p.axvline(sal_idx_f2-0.5,color='#7F77DD',lw=1.2,ls='--',alpha=0.8,zorder=5)
+        ax_p.text(sal_idx_f2-0.3,max(custo_v)*1.25,'Dez/2029',fontsize=6.5,color='#7F77DD',va='top',fontweight='bold')
+
+    ax_p.yaxis.set_major_formatter(plt.FuncFormatter(lambda v,_:f'R${v:.0f}k'))
+    ax_p.set_ylabel('R$ mil/mes',fontsize=8.5)
+    ax_p.set_xticks(x_f2[::6]); ax_p.set_xticklabels(labels_f2[::6],rotation=35,ha='right',fontsize=7)
+    for s in ['top']: ax_p.spines[s].set_visible(False)
+    ax_p.spines['left'].set_color('#D3D1C7'); ax_p.spines['bottom'].set_color('#D3D1C7')
+    ax_p.grid(axis='y',color='#D3D1C7',lw=0.5,zorder=0)
+
+    lines1,lbl1=ax_p.get_legend_handles_labels()
+    lines2,lbl2=ax_r.get_legend_handles_labels()
+    ax_p.legend(lines1+lines2,lbl1+lbl2,fontsize=7,framealpha=0.85,edgecolor='#D3D1C7',loc='upper left')
+
+    col_titulo=sc['color']
+    ibkr_final=sim['ibkr'].get(86,0)/1e6
+    cdi_final =sim['cdi'].get(86,0)/1000
+    comp_lbl  = ' (composto)' if key in ('ultra','otim') else ''
+    ax_p.set_title(f'{sc["label"].replace(chr(10)," ")}{comp_lbl} | IBKR dez/2032: R${ibkr_final:.2f}M | Reserva: R${cdi_final:.0f}k',
+                   fontsize=9,fontweight='bold',color=col_titulo,pad=6)
+
+fig8.suptitle('Quatro cenários salariais — Fase 2: Retorno ao Brasil (abr/2029 – dez/2032)\nBarras: renda imóveis + salário | Linha tracejada: custo de vida | Linha pontilhada: reserva RF',
+              fontsize=11,fontweight='bold',color='#2C2C2A',y=1.01)
+plt.tight_layout()
+buf8=io.BytesIO(); fig8.savefig(buf8,format='png',dpi=150,bbox_inches='tight',facecolor='white')
+buf8.seek(0); plt.close()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PDF — PORTRAIT A4
+# ══════════════════════════════════════════════════════════════════════════════
+doc=SimpleDocTemplate("/home/claude/Relatorio_Master_v23.pdf",pagesize=A4,
+    rightMargin=1.8*cm,leftMargin=1.8*cm,topMargin=1.8*cm,bottomMargin=1.8*cm)
+W=A4[0]-3.6*cm
+
+styles=getSampleStyleSheet()
+title_s =ParagraphStyle('t',fontSize=17,fontName='Helvetica-Bold',textColor=colors.HexColor('#0C447C'),spaceAfter=10)
+ver_s   =ParagraphStyle('v',fontSize=11,fontName='Helvetica-Bold',textColor=colors.HexColor('#185FA5'),spaceBefore=6,spaceAfter=4)
+sub_s   =ParagraphStyle('s',fontSize=8.5,fontName='Helvetica',textColor=colors.HexColor('#5F5E5A'),spaceAfter=10)
+sec_s   =ParagraphStyle('sec',fontSize=9,fontName='Helvetica-Bold',textColor=colors.HexColor('#888780'),spaceBefore=12,spaceAfter=5,letterSpacing=0.8)
+body_s  =ParagraphStyle('b',fontSize=9,fontName='Helvetica',textColor=colors.HexColor('#2C2C2A'),spaceAfter=4,leading=14)
+note_s  =ParagraphStyle('n',fontSize=7.5,fontName='Helvetica',textColor=colors.HexColor('#5F5E5A'),spaceAfter=2,leading=11)
+hdr_s   =ParagraphStyle('h',fontSize=7.5,fontName='Helvetica-Bold',textColor=colors.white,spaceAfter=0,leading=10)
+cap_s   =ParagraphStyle('c',fontSize=8,fontName='Helvetica',textColor=colors.HexColor('#888780'),spaceAfter=6,alignment=TA_CENTER)
+
+def sec(t): return Paragraph(t,sec_s)
+def hr(): return HRFlowable(width="100%",thickness=0.5,color=colors.HexColor('#D3D1C7'),spaceAfter=6)
+def hr2(): return HRFlowable(width="100%",thickness=1.5,color=colors.HexColor('#185FA5'),spaceAfter=8)
+def note(t): return Paragraph(f"• {t}",note_s)
+def body(t): return Paragraph(t,body_s)
+def P(t,s=None): return Paragraph(t,s or body_s)
+def PH(t): return Paragraph(t,hdr_s)
+
+def tbl(data,cws,hcol='#185FA5',last=True,alt=True):
+    n=len(data)-1
+    t=Table(data,colWidths=cws,repeatRows=1)
+    st=[('BACKGROUND',(0,0),(-1,0),colors.HexColor(hcol)),
+        ('TEXTCOLOR',(0,0),(-1,0),colors.white),('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),
+        ('FONTSIZE',(0,0),(-1,-1),8),('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+        ('TOPPADDING',(0,0),(-1,-1),3),('BOTTOMPADDING',(0,0),(-1,-1),3),
+        ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7'))]
+    if alt: st.append(('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1EFE8')]))
+    if last:
+        st+=[('BACKGROUND',(0,n),(-1,n),colors.HexColor('#E6F1FB')),
+             ('FONTNAME',(0,n),(-1,n),'Helvetica-Bold'),
+             ('TEXTCOLOR',(0,n),(-1,n),colors.HexColor('#0C447C')),
+             ('LINEABOVE',(0,n),(-1,n),1,colors.HexColor('#185FA5'))]
+    t.setStyle(TableStyle(st)); return t
+
+story=[]
+
+# CAPA
+story.append(Paragraph("Relatório Patrimonial Integrado",title_s))
+story.append(Paragraph("Versão 23.0 — IBKR_TETO v4 · Fundo SAR 4,4% SABB · 4 tabelas sensibilidade · premissas expandidas · mar/2026",ver_s))
+story.append(Paragraph(
+    "Gustavo Adolpho Santos Duarte  ·  15 de março de 2026  ·  Jan/2026–Dez/2032  ·  "
+    "Fase 1: Acumulação KAUST  ·  Fase 2: Retorno ao Brasil (abr/2029)  ·  "
+    "4 cenários salariais  ·  Monte Carlo  ·  Stress test  ·  Sensibilidade",sub_s))
+story.append(hr2())
+
+# NOTA METODOLÓGICA DE ABERTURA
+story.append(sec("NOTA METODOLÓGICA — TRÊS ESTRATOS DE LEITURA"))
+nota_abertura = Table([
+    [Paragraph("ESTRATO", ParagraphStyle('nh', fontSize=8, fontName='Helvetica-Bold', textColor=colors.white)),
+     Paragraph("CONTEÚDO", ParagraphStyle('nh', fontSize=8, fontName='Helvetica-Bold', textColor=colors.white)),
+     Paragraph("GRAU DE CERTEZA", ParagraphStyle('nh', fontSize=8, fontName='Helvetica-Bold', textColor=colors.white))],
+    [Paragraph("1. Fotografia patrimonial auditada", body_s),
+     Paragraph("Saldos IBKR, KAUST Savings/Pension, cripto, caixa BRL e imóveis em 15/03/2026 — extraídos de extratos e prints oficiais.", body_s),
+     Paragraph("Alta. Valores verificáveis em documentos primários.", ParagraphStyle('gs', fontSize=9, fontName='Helvetica-Bold', textColor=colors.HexColor('#27500A')))],
+    [Paragraph("2. Projeção-base 2026–2029", body_s),
+     Paragraph("Evolução patrimonial, renda imobiliária e reserva LCI/RF — baseadas nas premissas do Plano Executivo 3.0 e no cronograma operacional de referência.", body_s),
+     Paragraph("Média. Condicionada à execução do Plano: janela operacional set/2026 (Im.1), janela out/2027 (Im.2), aportes IBKR mantidos.", ParagraphStyle('ms', fontSize=9, fontName='Helvetica-Bold', textColor=colors.HexColor('#7A5000')))],
+    [Paragraph("3. Projeção expandida 2030–2033 ⚠", body_s),
+     Paragraph("Maturação imobiliária, renda em regime pleno, reserva LCI/RF acumulada — horizonte especulativo com múltiplas premissas incertas.", body_s),
+     Paragraph("Baixa. Usar como ordem de grandeza, não como meta patrimonial.", ParagraphStyle('rs', fontSize=9, fontName='Helvetica-Bold', textColor=colors.HexColor('#A32D2D')))],
+], colWidths=[4*cm, 8.5*cm, 5*cm])
+nota_abertura.setStyle(TableStyle([
+    ('BACKGROUND',(0,0),(-1,0),colors.HexColor('#185FA5')),
+    ('TEXTCOLOR',(0,0),(-1,0),colors.white),
+    ('FONTSIZE',(0,0),(-1,-1),9),
+    ('TOPPADDING',(0,0),(-1,-1),5),('BOTTOMPADDING',(0,0),(-1,-1),5),
+    ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.HexColor('#F7F7F5'),colors.HexColor('#EDECEA'),colors.HexColor('#FDF5F5')]),
+    ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+    ('VALIGN',(0,0),(-1,-1),'TOP'),
+    ('BACKGROUND',(2,1),(2,1),colors.HexColor('#EAF3DE')),
+    ('BACKGROUND',(2,2),(2,2),colors.HexColor('#FFF8EE')),
+    ('BACKGROUND',(2,3),(2,3),colors.HexColor('#FFF0F0')),
+]))
+story.append(nota_abertura)
+story.append(Paragraph(
+    "Esta nota foi incorporada a pedido do ChatGPT (OpenAI) na revisão quadripartite de 15/03/2026. "
+    "Os números da projeção-base não foram alterados — o que muda é o enquadramento: "
+    "datas imobiliárias são janelas de decisão e execução, não garantias lineares.",
+    note_s))
+story.append(Spacer(1, 8))
+
+# Premissas
+prem=[['Parâmetro','Valor','Fonte / Observação'],
+      # ── Macroeconômicas ──
+      [P('IPCA premissa central<super>1</super>',note_s),'4,5% a.a.','Meta BC — corrige custo de vida, tickets e manutenção'],
+      ['IPCA stress','8,0% a.a.','Cenário adverso — stress test seção 5B'],
+      ['Selic / CDI','13,25% / 10,5%','Taxas vigentes mar/2026'],
+      [P('LCI/RF líquido<super>2</super>',note_s),'88,35% CDI ≈ 11,66% a.a.','Ver nota 2'],
+      ['Câmbio USD/BRL (base)','R$ 5,80','Referência mar/2026 — sensibilidade em seção 6'],
+      # ── IBKR / KAUST ──
+      [P('Retorno IBKR<super>3</super>',note_s),'8,0% a.a.','Ver nota 3'],
+      ['Ouro (hedge)','8% portfólio | 6% a.a.','Proteção de cauda — não gera renda passiva'],
+      [P('IBKR_TETO Fase 1<super>4</super>',note_s),'USD 2.800/mês','Ver nota 4'],
+      ['KAUST Savings','USD 1.133/mês (total)','EE USD 566 + ER USD 566 match — extrato real'],
+      ['KAUST Pension','USD 566/mês','Fully Vested abr/2026 — extrato real'],
+      [P('Fundo Reserva SAR<super>5</super>',note_s),'Teto R$120k | 4,4% a.a.','Ver nota 5'],
+      # ── Arquitetura Fase 1 ──
+      [P('Fluxo Fase 1<super>6</super>',note_s),'IBKR_TETO → excedente → Brasil','Ver nota 6'],
+      [P('Migração saída KAUST<super>7</super>',note_s),'Sav + Pen + Fundo SAR → IBKR','Ver nota 7'],
+      ['Custo Arabia (Fase 1)','SAR 8.500/mês','SAR 6.500 base + SAR 2.000 viagens'],
+      ['Travel Allowance','SAR 9.100/evento','Jan/2027, jan/2028, jan/2029 — aporte extra IBKR'],
+      # ── Brasil / Imóveis ──
+      ['Custo de vida Brasil','R$14.000 + IPCA','Fase 2 — corrigido mensalmente'],
+      [P('Plano saúde ANS<super>S</super>',note_s),P('R$2.635/mês (mar/2029)<super>S</super>',note_s),'Ver nota S'],
+      ['Manutenção imóveis','R$2.000/mês total','R$60k a cada 5 anos × 2 imóveis — sai da receita'],
+      ['IRPF aluguel','Progressivo 2026','Lei 15.270/2025 — isenção R$5k / redutor até R$7.350'],
+      [P('Fator CAPEX<super>8</super>',note_s),'1,5× (tripartite base)','Ver nota 8'],
+      ['Valorização imóveis','8% cons / 10% base / 15% otim','N(10%;3%) no Monte Carlo'],
+      ['Im.1 — Vila Corumbau','100% | R$210k CAPEX','75m² 2Q piscina — set/2026 — ver seção 2B'],
+      [P('Im.1 — benchmark<super>3c</super>',note_s),'12 CBA Airbnb auditados','mar/2026 | índice apelo 4.7 | ver nota 3c'],
+      [P('Im.1 — renda base<super>3d</super>',note_s),'R$8.625/mês (182n, 50%)','Cons R$5.964 | Otim R$11.573 | ver nota 3d'],
+      ['Im.1 — OPEX','21% gestão própria','Airbnb 15% + limpeza/manut 6%'],
+      ['Im.2 — Casa 3 Penas','66% SPE | R$1.216M entrada','Terreno R$523k + R$700k×1,5×66% — out/2027'],
+      [P('Im.2 — benchmark<super>3b</super>',note_s),'Mandala/Budião auditados','mar/2026 | por suite/casal/noite | ver nota 3b'],
+      [P('Im.2 — maturação<super>9</super>',note_s),'2 anos (−30%/−15%/pleno)','Ver nota 9'],
+      ['Im.2 — Caixa CEF','80% | R$560k | R$5.038/mês SAC','9% a.a. × 20 anos — entrada R$140k — sai da receita Im.2'],
+      [P('Reajuste salarial KAUST<super>11</super>',note_s),'4% a.a. em julho','Ver nota 11'],
+      [P('CDI_RES_TETO<super>10</super>',note_s),'R$200k','Ver nota 10'],
+      ['Cenários salariais','0 / 8k / 12k / 16k R$/mês','A partir de dez/2029 — salário líquido (IRRF fonte)'],
+      ['Cisne Negro','6m operacional / 12m pandemia','Seção 5B — CDI residual calculado'],
+]
+story.append(sec("PREMISSAS — PLANO EXECUTIVO 3.0 | VERSÃO 23 | MAR/2026"))
+t_prem = Table(prem, colWidths=[4.8*cm,3.8*cm,7.9*cm], repeatRows=1)
+t_prem.setStyle(TableStyle([
+    ('BACKGROUND',(0,0),(-1,0),colors.HexColor('#185FA5')),
+    ('TEXTCOLOR',(0,0),(-1,0),colors.white),
+    ('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),
+    ('FONTSIZE',(0,0),(-1,-1),7.5),
+    ('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+    ('TOPPADDING',(0,0),(-1,-1),3),('BOTTOMPADDING',(0,0),(-1,-1),3),
+    ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+    ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1EFE8')]),
+    ('VALIGN',(0,0),(-1,-1),'TOP'),
+]))
+story.append(t_prem)
+story.append(note("1 IPCA 4,5% corrige custo de vida, tickets de hospedagem e manutenção. Stress 8% usado no cisne negro."))
+story.append(note("2 LCI líquido: 93% CDI × (1 − 5% IR efetivo) = 88,35% CDI ≈ 11,66% a.a. (MP 2025, Lei 15.270/2025)."))
+story.append(note("3 Retorno IBKR 8% a.a. conservador (Vanguard VT histórico ~10%; modelo usa 8% como margem de segurança)."))
+story.append(note("3b Benchmark Im.2 (auditado mar/2026): Casa Mandala R$4.500÷4Q=R$1.125/suite alta; Vila Budião R$1.224/unidade. Convergência R$950–1.225/suite. Modelo usa R$1.300 alta (prêmio 20%). Praia do Espelho usada como referência de maturação — produto diferente (casa inteira 4-5Q)."))
+story.append(note("3c Benchmark Im.1 (auditado mar/2026 via ChatGPT): 12 comparáveis Airbnb (CBA-01 a CBA-12) no cluster Corumbau vila. Janelas: maio, outubro, novembro, réveillon. Índice de Apelo Arquitetônico 4.7/5.0 (Arq 5, Paisag 5, Espaço 4). Tickets por temporada calibrados entre piso ChatGPT e benchmarking real."))
+story.append(note("3d Renda Im.1: sazonalidade alta/ombro/baixa/réveillon, OPEX 21% (gestão própria), maturação 8m (base). Conservador: 146n (40%), compressão −3%/ano real ano 3+. Base: 182n (50%). Otimista: 209n (57%). Sem SPE, sem CEF."))
+story.append(note("4 IBKR_TETO USD 2.800/mês fixo (Plano Executivo v4). Excedente acima do teto vai ao Brasil."))
+story.append(note("5 Fundo Reserva SAR: acumula excedente Arabia em SABB Commodity Investment Account (4,4% a.a., Shariah, mar/2026). Teto R$120k. Excedente acima do teto vai para LCI Brasil. Na saída KAUST converte a USD → IBKR."))
+story.append(note("6 Fluxo Fase 1: NET_PAY → deduz CUSTO_SAR → IBKR_TETO fixo → excedente → CDI_res Brasil (até R$200k) → fundo SAR SABB (até R$120k) → LCI Brasil."))
+story.append(note("7 Migração mar/2029: Savings + Pension + Fundo SAR convertidos a USD em bloco → IBKR."))
+story.append(note("8 Fator CAPEX 1,5× = tripartite ChatGPT/Gemini/DeepSeek. Pessimista 1,2×, otimista 1,8×. N(1,5;0,2) no Monte Carlo."))
+story.append(note("9 Maturação Im.2: -30% ano 1, -15% ano 2, pleno out/2029. Desconto calibrado vs Espelho (mercado maduro 15+ anos) — conceito transferível, ticket base é Mandala/Budião."))
+story.append(note("10 CDI_RES_TETO R$200k: colchão de liquidez Brasil. Excedente acima vai para LCI (menor liquidez, maior retorno)."))
+story.append(note("11 Reajuste salarial KAUST: Basic + Overbase reajustam juntos (auditado). Aplicado em m=12 (jul/27), m=24 (jul/28), m=36 (jul/29)."))
+story.append(body("⚑ Renda dos imóveis na Fase 1 (set/2026–mar/2029): vai para reserva CDI no Brasil. "
+                  "Em mar/2029 essa reserva vale ~R$370k e continua rendendo Selic na Fase 2 como buffer estratégico."))
+story.append(Spacer(1,8))
+
+# Fotografia patrimonial
+fp=[['Ativo','Valor','Observação'],
+    ['IBKR (ETFs VTI/VXUS/BND/VNQ)','USD 10.594','+USD 6.854 em 74 dias vs jan/2026'],
+    ['KAUST Savings','USD 47.223','Retorno 40,09% em 18 meses (extrato real)'],
+    ['KAUST Pension','USD 19.630','Retorno 6,92% — Fully Vested abr/2026'],
+    ['Total KAUST + IBKR','USD 77.447','—'],
+    ['Cripto — BTC','USDT 1.153','Preço médio entrada USDT 69.528'],
+    ['Cripto — ETH','USDT 552','Preço médio USDT 4.051'],
+    ['Cripto — BNB/RLC/SOL/ADA/DOT','USDT 570','Posições residuais'],
+    ['Cripto — USDT (dry powder)','USDT 641','Aguardando sinal de entrada'],
+    ['Nubank CDI (construção)','R$ 105.585','Entrada + contingência Casa Maior'],
+    ['Nubank reserva emergência','R$ 7.562','110% CDI'],
+    ['XP + Nubank + BB','~R$ 19.000','Ações e fundos'],
+    [P('Terreno 486m² (Corumbau vila)<super>T1</super>', body_s),'R$ 136.195','486,41m² × R$280/m² (mar/2026)'],
+    [P('Terreno 660m² (Ponta Corumbau)<super>T2</super>', body_s),'R$ 792.000','660m² × R$1.200/m² (mar/2026 — valorizado de R$619k)'],
+    ['PATRIMÔNIO TOTAL ESTIMADO','~R$ 1,35M financeiro + imóveis','Imóveis: R$136k (Corumbau) + R$792k (Ponta) = R$928k'],
+]
+story.append(sec("FOTOGRAFIA PATRIMONIAL — 15/03/2026"))
+story.append(tbl(fp,[5.5*cm,3.5*cm,7.5*cm]))
+story.append(note("S Plano saude ANS: base R$1.100/mes em jan/2026 × (1,10)^(3+anos) × faixa +80% (>=49 anos). Em mar/2029 (53 anos): R$2.635/mes. Reajuste teto ANS 10%/ano. Em dez/2032 (57 anos): ~R$3.854/mes."))
+story.append(note("T1 Terreno 486m² (Corumbau vila): valor auditado mar/2026 com corretor local. R$280/m²."))
+story.append(note("T2 Terreno 660m² (Ponta Corumbau): valor auditado mar/2026 com a proprietária. R$1.200/m² (valorizado de R$619k em referência anterior)."))
+story.append(PageBreak())
+
+# GRÁFICOS
+story.append(sec("1A. EVOLUÇÃO PATRIMONIAL — CENÁRIO ULTRA PESSIMISTA (SEM SALÁRIO NO BRASIL)"))
+story.append(Image(buf1a,width=W,height=W*0.46))
+story.append(Paragraph("Sem salário após o retorno. Reserva LCI/RF acumula apenas renda dos imóveis na Fase 1 e "
+                        "rende Selic na Fase 2 sem aportes adicionais. IBKR intocado.",cap_s))
+
+story.append(sec("1B. EVOLUÇÃO PATRIMONIAL — CENÁRIO OTIMISTA (R$14k/MÊS A PARTIR DE DEZ/2029)"))
+story.append(Image(buf1b,width=W,height=W*0.46))
+story.append(Paragraph("Salário R$14k a partir de dez/2029. Excedente mensal (receita - custo de vida) vai para RF. "
+                        "Reserva LCI/RF cresce progressivamente. IBKR intocado.",cap_s))
+story.append(Spacer(1,6))
+
+story.append(sec("1C. ACUMULAÇÃO DA RESERVA CDI/SELIC — 4 CENÁRIOS SALARIAIS"))
+story.append(body("Fase 1 (set/2026–mar/2029): linha única — renda dos imóveis acumula em CDI igual em todos os cenários. "
+                  "Fase 2 (abr/2029+): sem salário por 8 meses em qualquer cenário. A partir de dez/2029 divergem "
+                  "conforme o salário obtido no Brasil."))
+story.append(Image(buf1c,width=W,height=W*0.42))
+story.append(Spacer(1,6))
+
+story.append(sec("2. PATRIMÔNIO TOTAL POR CENÁRIO DE VALORIZAÇÃO IMOBILIÁRIA"))
+story.append(body("Cenários 8%/12%/15% referem-se exclusivamente à valorização de mercado dos imóveis físicos. "
+                  "IBKR, cripto e reserva LCI/RF/RF são idênticos nos três cenários."))
+story.append(Image(buf2,width=W,height=W*0.38))
+story.append(Spacer(1,6))
+
+# ── SEÇÃO Im.1 — VILA CORUMBAU ────────────────────────────────────────────────
+story.append(sec("2B. IMÓVEL 1 — VILA CORUMBAU | BENCHMARK AIRBNB"))
+story.append(body("Benchmark auditado em mar/2026 com 12 comparáveis Airbnb (CBA-01 a CBA-12) no mesmo cluster "
+                  "espacial de Corumbau. Produto: 75m², 2Q, piscina protagonista, rústico sofisticado. "
+                  "Índice de apelo arquitetônico: 4.7/5.0 (Arq 5, Paisag 5, Espaço 4). "
+                  "OPEX 21% (gestão própria). SPE 100%. Sem parcela CEF. "
+                  "Conservador inclui compressão competitiva −3%/ano real a partir do ano 3 ³."))
+story.append(Image(buf2b,width=W,height=W*0.30))
+
+im1_mat_tbl=[['Período','Cenário','Diária alta','Diária ombro','Diária baixa','Renda líq.\naprox.'],
+         ['Set/2026–Mai/2027\n(maturação base)','Base\n(−15%, 8m)','R$612','R$450','R$366','~R$5.800/mês'],
+         ['Mai/2027+\n(regime pleno)','Conservador\n(146n, 40%)','R$620','R$460','R$380','~R$4.700/mês ³'],
+         ['Mai/2027+\n(regime pleno)','Base\n(182n, 50%)','R$720','R$530','R$430','~R$6.800/mês'],
+         ['Mai/2027+\n(regime pleno)','Otimista\n(209n, 57%)','R$820','R$620','R$480','~R$9.100/mês'],
+]
+story.append(KeepTogether([
+    Paragraph("Tabela 2B — Im.1 Vila Corumbau (100%) — Benchmark: 12 comparáveis Airbnb Corumbau (mar/2026) ³", cap_s),
+    tbl(im1_mat_tbl,[3.0*cm,2.5*cm,2.3*cm,2.3*cm,2.3*cm,3.0*cm],last=False),
+    Paragraph("• ³ Conservador: compressão competitiva −3%/ano real a partir do ano 3 (m=36). Novos concorrentes em segmento acessível comprimem ticket. Base e otimista sem compressão.", note_s),
+    Paragraph("• Réveillon (não na tabela): R$850/noite (cons) / R$1.100 (base) / R$1.400 (otim) — pacote 7-9 noites.", note_s),
+    Paragraph("• OPEX 21%: Airbnb ~15% + limpeza/manutenção ~6%. Gestão própria / sócio local.", note_s),
+    Paragraph("• Fonte: benchmarking manual Airbnb com ChatGPT (mar/2026). Janelas: maio, outubro, novembro, réveillon. Documento anexo ao Plano Executivo.", note_s),
+]))
+story.append(Spacer(1,8))
+
+story.append(sec("3. IMÓVEL 2 — PONTA DO CORUMBAU | CURVA DE MATURAÇÃO"))
+story.append(body("Ticket base auditado em Mandala/Budião (vizinhos diretos, Corumbau, mar/2026): R$1.300/suite alta — "
+                  "produto pousada boutique, 6 suítes independentes. "
+                  "A curva de maturação usa Praia do Espelho como referência de mercado maduro (15+ anos): "
+                  "desconto -30% (ano 1), -20% (ano 2), -10% (ano 3), 0% (pleno out/2030). "
+                  "Espelho e Corumbau são produtos diferentes — Espelho é casa inteira 4-5Q vs suítes independentes do Master. "
+                  "O desconto de maturação é o conceito transferível, não o ticket absoluto ¹."))
+story.append(Image(buf3,width=W,height=W*0.30))
+
+mat_tbl=[['Período','Desconto\nvs. Espelho','Diária alta\ntemporada','Diária baixa\ntemporada','Renda líq.\n66% aprox.'],
+         ['Out/2027–Set/2028 (ano 1)','-30%','R$ 910/suite','R$ 630/suite','~R$ 5.500/mês'],
+         ['Out/2028–Set/2029 (ano 2)','-20%','R$ 1.040/suite','R$ 720/suite','~R$ 6.700/mês'],
+         ['Out/2029–Set/2030 (ano 3)','-10%','R$ 1.170/suite','R$ 810/suite','~R$ 7.900/mês'],
+         ['Out/2030+ (regime pleno)','0%','R$ 1.300/suite','R$ 900/suite','~R$ 9.000/mês'],
+         ['2032–2034 ¹','Potencial +5–15%','R$ 1.365–1.495+','—','Upside não modelado'],
+]
+story.append(KeepTogether([
+    Paragraph("Tabela 3 — Curva de maturação | Ponta do Corumbau (66%) — Benchmark base: Mandala/Budião (mar/2026) ²", cap_s),
+    tbl(mat_tbl,[3.3*cm,2.5*cm,3.0*cm,3.0*cm,3.7*cm],last=False),
+    Paragraph("• ¹ Consolidação plena estimada 2032–2034. Precedentes: Trancoso ~10-12 anos, Arraial ~8-10 anos, Praia do Espelho ~12-15 anos. Oferta estruturalmente limitada pelo rio e pelo mar.", note_s),
+    Paragraph("• ² Benchmark Im.2 (auditado mar/2026): Casa Mandala + Vila Budião (vizinhos diretos, Corumbau). Ticket base R$1.300/suite alta. Praia do Espelho (R$2.800+/noite) é referência de mercado maduro para calibrar o desconto de maturação — produto diferente (casa inteira 4-5Q). O desconto percentual é transferível; o ticket absoluto não.", note_s),
+]))
+story.append(Spacer(1,6))
+
+story.append(sec("4. ANÁLISE DE MONTE CARLO — 5.000 SIMULAÇÕES"))
+story.append(body("Variáveis independentes: retorno ETFs N(8%,12%), IPCA N(4,5%,1,5%), câmbio N(5,80,0,80), "
+                  "ocupação N(100%,15%). P10=pessimista, P50=mediana, P90=otimista."))
+story.append(Image(buf4,width=W,height=W*0.35))
+
+mc_tbl=[['Métrica','P10','P50 (mediana)','P90','Base deterministico'],
+        ['IBKR consolidado mar/2029',f'R${p10_i:.2f}M',f'R${p50_i:.2f}M',f'R${p90_i:.2f}M',f'R${sims["otim"]["ibkr"][MIGRATE_M]/1e6:.2f}M'],
+        ['Patrimônio total mar/2029',f'R${p10_t:.2f}M',f'R${p50_t:.2f}M',f'R${p90_t:.2f}M',f'R${total_pat(MIGRATE_M,"otim"):.2f}M'],
+        ['Renda passiva abr/2029',f'R${p10_r:.1f}k/mês',f'R${p50_r:.1f}k/mês',f'R${p90_r:.1f}k/mês',
+         f"R${(renda_total_im(TRANSITION_M)+sims['otim']['ibkr'][TRANSITION_M]*0.04/12)/1000:.1f}k/mês"],
+]
+story.append(tbl(mc_tbl,[4.5*cm,2.8*cm,3.2*cm,2.8*cm,3.2*cm],last=False))
+story.append(Spacer(1,4))
+custo_abr29=custo_vida(TRANSITION_M)/1000
+prob_tbl=[['Probabilidade','Resultado'],
+          [f'Renda passiva > custo Brasil abr/2029 (R${custo_abr29:.1f}k)',f'{np.mean(mc_renda>custo_abr29)*100:.1f}%'],
+          ['Renda passiva > R$25k/mês',f'{np.mean(mc_renda>25)*100:.1f}%'],
+          ['Renda passiva > R$20k/mês',f'{np.mean(mc_renda>20)*100:.1f}%'],
+          ['Renda passiva > R$15k/mês',f'{np.mean(mc_renda>15)*100:.1f}%'],
+]
+story.append(tbl(prob_tbl,[11*cm,5.5*cm],hcol='#3B6D11',last=False))
+story.append(PageBreak())
+
+story.append(sec("5. STRESS TEST — CENÁRIOS ADVERSOS"))
+story.append(body("Base: premissas Plano Executivo 3.0. Stress moderado: retorno 6%, IPCA 6%, câmbio R$5,20, occ. -15%. "
+                  "Stress severo: retorno 4%, IPCA 8%, câmbio R$4,80, occ. -20%."))
+story.append(Image(buf5,width=W,height=W*0.38))
+st_tbl=[['Cenário','Câmbio','IPCA','Occ.','Renda Im.','Ret. IBKR','Custo','Total','Cob.']]
+for lbl,p in stress_sc.items():
+    bal=10594*p['cambio']; cdi_st=0
+    for m in range(TRANSITION_M+1):
+        rim=renda_total_im(m)*p['occ']
+        if m<MIGRATE_M:
+            bal=bal*(1+p['ibkr_r']/12)+2800*p['cambio']
+            cdi_st=cdi_st*(1+CDI/12)+(rim if m>=IM1_START else 0)
+        elif m==MIGRATE_M:
+            bal=bal*(1+p['ibkr_r']/12)+2800*p['cambio']
+            bal+=(savings_raw(m)+pension_raw(m))*(p['cambio']/CAMBIO)
+            cdi_st=cdi_st*(1+CDI/12)+rim
+        else:
+            bal=bal*(1+p['ibkr_r']/12); cdi_st=cdi_st*(1+CDI/12)
+    rim_s=renda_total_im(TRANSITION_M)*p['occ']; ret=bal*0.04/12
+    custo_s=custo_vida(TRANSITION_M); tot=(rim_s+ret)/1000; cob=tot/custo_s*1000*100
+    st_tbl.append([lbl,f"R${p['cambio']:.2f}",f"{p['ipca']*100:.0f}%",f"{int(p['occ']*100)}%",
+                   f"R${rim_s/1000:.1f}k",f"R${ret/1000:.1f}k",f"R${custo_s/1000:.1f}k",
+                   f"R${tot:.1f}k",f"{cob:.0f}%"])
+story.append(tbl(st_tbl,[3.0*cm,1.6*cm,1.3*cm,1.2*cm,2.3*cm,2.2*cm,2.2*cm,2.2*cm,1.8*cm],last=False))
+story.append(Spacer(1,8))
+
+# PAINEL CHATGPT — ASSIMETRIA PATRIMÔNIO VS FLUXO
+story.append(sec("5B. CISNE NEGRO — SOBREVIVÊNCIA SEM RENDA IMOBILIÁRIA"))
+story.append(hr())
+story.append(body(
+    "Simulação de interrupção total da renda imobiliária a partir de jan/2030 (10 meses após retorno). "
+    "Durante o período o IBKR continua gerando renda passiva de 4% a.a. O custo coberto inclui "
+    "vida + plano saúde ANS + manutenção. CDI residual: saldo remanescente ao fim do período."))
+story.append(Image(buf5b, width=W*0.75, height=W*0.30))
+story.append(note(f"Cisne Negro 6m (operacional): CDI residual R${cdi_6m/1000:.0f}k — cobre obra emergencial, interdição, reforma."))
+story.append(note(f"Cisne Negro 12m (pandemia): CDI residual R${cdi_12m/1000:.0f}k — cobre evento COVID-level."))
+story.append(note("24 meses seria cenário de guerra civil — não modelado. Coberto por IBKR se necessário."))
+story.append(Spacer(1,4)); story.append(hr())
+story.append(body(
+    "Solicitado pelo ChatGPT (revisão quadripartite): impacto de atraso imobiliário combinado com retorno IBKR reduzido. "
+    "Hipótese: Imóvel 1 entra em mar/2027 (6 meses de atraso), Imóvel 2 não opera em abr/2029, "
+    "retorno IBKR 6% a.a., custo Brasil R$17k/mês (acima do base). "
+    "Resultado: patrimônio pouco afetado — fluxo mensal materialmente reduzido."))
+
+adv_data = [
+    ['Métrica', 'Cenário base', 'Cenário adverso composto', 'Variação'],
+    ['IBKR em mar/2029', 'R$1,87M', 'R$1,84M', '-R$31k (-1,7%)'],
+    ['Reserva LCI/RF em mar/2029', 'R$370k', 'R$194k', '-R$176k (-48%)'],
+    ['Renda imóveis abr/2029', 'R$14,8k/mês', 'R$7,3k/mês', '-R$7,5k/mês'],
+    ['Retirada IBKR 4%', 'R$6,2k/mês', 'R$6,1k/mês', '-R$0,1k/mês'],
+    ['Renda total abr/2029', 'R$21,0k/mês', 'R$13,4k/mês', '-R$7,6k/mês'],
+    ['Custo de vida Brasil', 'R$16,1k/mês', 'R$17,0k/mês (acima do previsto)', '+R$0,9k/mês'],
+    ['Cobertura do custo de vida', '131%', '79%', '-52pp'],
+    ['Déficit mensal', 'zero', 'R$3,6k/mês', '+R$3,6k/mês'],
+    ['Reserva LCI/RF cobre déficit por', '—', '54 meses (4,5 anos)', '—'],
+    ['Patrimônio total mar/2029', 'R$4,26M', '~R$4,01M', '-R$250k (-5,9%)'],
+]
+t_adv = Table(adv_data, colWidths=[5.5*cm, 3.5*cm, 5*cm, 3.5*cm])
+t_adv.setStyle(TableStyle([
+    ('BACKGROUND',(0,0),(-1,0),colors.HexColor('#7A5000')),
+    ('TEXTCOLOR',(0,0),(-1,0),colors.white),
+    ('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),
+    ('FONTSIZE',(0,0),(-1,-1),8.5),
+    ('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+    ('TOPPADDING',(0,0),(-1,-1),4),('BOTTOMPADDING',(0,0),(-1,-1),4),
+    ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#FFF8EE')]),
+    ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+    ('FONTNAME',(0,4),(-1,4),'Helvetica-Bold'),
+    ('BACKGROUND',(0,4),(-1,4),colors.HexColor('#FFF0F0')),
+    ('TEXTCOLOR',(3,4),(3,4),colors.HexColor('#A32D2D')),
+    ('FONTNAME',(0,8),(-1,8),'Helvetica-Bold'),
+    ('BACKGROUND',(0,8),(-1,8),colors.HexColor('#EAF3DE')),
+    ('TEXTCOLOR',(1,8),(1,8),colors.HexColor('#27500A')),
+    ('FONTNAME',(0,10),(-1,10),'Helvetica-Bold'),
+    ('BACKGROUND',(0,10),(-1,10),colors.HexColor('#F1EFE8')),
+    ('LINEABOVE',(0,10),(-1,10),1,colors.HexColor('#7A5000')),
+]))
+story.append(t_adv)
+story.append(Spacer(1,4))
+story.append(note(
+    "Leitura central (ChatGPT): o modelo é forte em patrimônio mesmo sob atraso (-5,9%), mas sua folga de "
+    "renda em abr/2029 depende mais do cronograma imobiliário do que a versão base deixa transparecer. "
+    "A reserva LCI/RF de R$194k cobre 54 meses de déficit — o plano continua sustentável em fluxo, mas "
+    "sem a folga confortável do cenário-base."))
+story.append(note(
+    "Nota metodológica: este cenário adverso composto não é equivalente ao stress test da seção 5 "
+    "(que testa macro adverso). Ele testa especificamente o risco de execução imobiliária — "
+    "a variável que o ChatGPT identificou como mais sensível e menos explicitada na versão anterior."))
+story.append(note(
+    "Monte Carlo vs. cenário narrativo — dois instrumentos complementares: o Monte Carlo (seção 4) captura "
+    "dispersão estatística de variáveis macro (retorno, IPCA, câmbio, ocupação) com 5.000 simulações "
+    "independentes. O cenário adverso composto (esta seção) captura risco operacional específico — "
+    "atraso de execução imobiliária — que não é adequadamente modelado por distribuições estatísticas. "
+    "Ambos são necessários para uma leitura completa de risco. [ChatGPT — revisão quadripartite]"))
+story.append(Spacer(1,8))
+
+story.append(sec("6. TABELA DE SENSIBILIDADE — RENDA PASSIVA EM ABR/2029"))
+story.append(body("4 heatmaps: verde = acima de R$20k/mês, vermelho = abaixo de R$15k/mês. "
+                  "6A-6B: câmbio como driver USD×BRL — impacta retirada IBKR. "
+                  "6C-6D: CDI como driver de renda financeira — impacta reserva LCI/RF. "
+                  "Aluguel em BRL é hedge natural contra desvalorização do real."))
+story.append(Image(buf6,width=W,height=W*0.42))
+story.append(Spacer(1,6))
+story.append(Image(buf6cd,width=W,height=W*0.42))
+
+story.append(sec("7. COBERTURA DO CUSTO DE VIDA AO LONGO DO TEMPO"))
+story.append(body("Percentual do custo de vida coberto pela renda imobiliária pura e com retirada IBKR 4%. "
+                  "Antes de abr/2029: custo em SAR — não entra nesta métrica."))
+story.append(Image(buf7,width=W,height=W*0.38))
+story.append(Spacer(1,8))
+
+story.append(sec("8. QUATRO CENÁRIOS SALARIAIS — FASE 2 (ABR/2029 – DEZ/2032)"))
+story.append(body("Barras laranjas = renda imóveis | Barras roxas = salário (a partir de dez/2029) | "
+                  "Linha tracejada vermelha = custo total (vida+saude+manut.) | Linha pontilhada = reserva LCI/RF acumulada. "
+                  "Todos os cenários: sem salário nos 8 primeiros meses (abr–nov/2029). "
+                  "Ultra pessimista e otimista: cenários compostos com todas as variáveis pessimistas/otimistas simultâneas."))
+story.append(Image(buf8,width=W,height=W*0.75))
+
+# Tabela resumo 4 cenários
+story.append(Spacer(1,4))
+story.append(sec("RESUMO DOS QUATRO CENÁRIOS EM DEZ/2032"))
+sc_tbl=[['Cenário','Salário','IBKR\ndez/2032','Reserva LCI\ndez/2032','Total Pat.\n(val. cenário)','Renda Disp.\ndez/2032']]
+for key,sc in SALARY_SCENARIOS.items():
+    if key == 'ultra':
+        sim_r = {'ibkr': sim_ultra_comp_ibkr, 'cdi': sim_ultra_comp_cdi}
+        val_r = 0.07; fcap_r = 1.2
+    elif key == 'otim':
+        sim_r = {'ibkr': sim_otim_comp_ibkr, 'cdi': sim_otim_comp_cdi}
+        val_r = 0.15; fcap_r = 1.8
+    else:
+        sim_r = sims[key]; val_r = 0.10; fcap_r = 1.5
+    ibkr_f = sim_r['ibkr'].get(83,0)/1e6
+    lci_f_val = sim_r.get('lci', sim_r['cdi']).get(83,0)
+    cdi_f  = (sim_r['cdi'].get(83,0) + lci_f_val)/1000
+    pat_f  = (sim_r['ibkr'].get(83,0)+im1_mkt_param(83,fcap_r,val_r)+
+              im2_mkt_param(83,fcap_r,val_r)+cripto_at(83)+
+              sim_r['cdi'].get(83,0)+lci_f_val)/1e6
+    if key == 'ultra':
+        rim_f = renda_liq_im1(83,'conservador',0.70) + (renda_im2_param(80,'conservador',0.70) if 80>=IM2_START else 0)
+    elif key == 'otim':
+        rim_f = renda_liq_im1(83,'otimista',1.10) + renda_im2_param(83,'otimista',1.10)
+    else:
+        rim_f = renda_total_im(83)
+    sal_f = sc['sal']; ibkr_r = sim_r['ibkr'].get(83,0)*0.04/12
+    renda_f = (rim_f + sal_f + ibkr_r)/1000
+    comp_lbl = ' ©' if key in ('ultra','otim') else ''
+    sc_tbl.append([sc['label'].replace('\n',' ')+comp_lbl,
+                   f"R${sc['sal']/1000:.0f}k/mês" if sc['sal']>0 else "—",
+                   f"R${ibkr_f:.2f}M",f"R${cdi_f:.0f}k",f"R${pat_f:.2f}M",f"R${renda_f:.1f}k/mês"])
+story.append(tbl(sc_tbl,[4.5*cm,2.5*cm,2.5*cm,2.5*cm,2.5*cm,2.5*cm]))
+story.append(note("© = cenário composto: ultra pessimista (val 7%, CAPEX 1,2x, casa inteira) / otimista (val 15%, CAPEX 1,8x, 6 suites +20%)"))
+
+# TABELAS DETALHADAS
+story.append(sec("9. TABELA PATRIMONIAL DETALHADA — JAN/2026 A DEZ/2032 (STEP 4 MESES)"))
+story.append(hr())
+h_p=['Data','IBKR\n(R$M)','Savings','Pension','Fundo\nSAR','Imóvel 1\n(R$M)','Imóvel 2\n66% (R$M)',
+     'LCI/RF\nUltra¹','LCI/RF\nBase²','Cripto\n(R$M)','Total\nUltra¹','Total\nBase²']
+cw_p=[2.0*cm,1.5*cm,1.4*cm,1.4*cm,1.3*cm,1.6*cm,1.7*cm,1.4*cm,1.4*cm,1.2*cm,1.8*cm,1.8*cm]
+td_p=[h_p]
+for i,m in enumerate(points):
+    sv=savings_raw(m)/1e6 if m<MIGRATE_M else 0
+    pn=pension_raw(m)/1e6 if m<MIGRATE_M else 0
+    fs=sims['inter']['fundo'].get(m,0)/1e6 if m<MIGRATE_M else 0
+    cdi_u=(sim_ultra_comp_cdi.get(m,0)+sim_ultra_comp_lci.get(m,0))/1e6
+    cdi_o=(sims['inter']['cdi'][m]+sims['inter']['lci'][m])/1e6
+    fase="◆ " if m>=TRANSITION_M else ""
+    def fmt_cdi(v): return f"{v*1000:.0f}k" if v<1 else f"{v:.2f}"
+    ibkr_v=sims['otim']['ibkr'][m]/1e6
+    im1_v=im1_mkt(m,0.10)/1e6
+    im2_v=im2_mkt(m,0.10)/1e6
+    tot_u=sim_ultra_comp_ibkr.get(m,ibkr_v*1e6)/1e6+sv+pn+im1_mkt_param(m,1.2,0.07)/1e6+im2_mkt_param(m,1.2,0.07)/1e6+cripto_at(m)/1e6+cdi_u
+    tot_o=ibkr_v+sv+pn+fs+im1_v+im2_v+cripto_at(m)/1e6+cdi_o
+    fs_str = f"{fs:.2f}" if fs>0 else ("→IBKR" if m>=MIGRATE_M else "—")
+    td_p.append([f"{fase}{labels[i]}",f"{ibkr_v:.2f}",
+        f"{sv:.2f}" if sv>0 else "→IBKR",f"{pn:.2f}" if pn>0 else "→IBKR",
+        fs_str,
+        f"{im1_v:.2f}",f"{im2_v:.2f}",
+        fmt_cdi(cdi_u),fmt_cdi(cdi_o),
+        f"{cripto_at(m)/1e6:.3f}",f"{tot_u:.2f}",f"{tot_o:.2f}"])
+
+last_p=len(td_p)-1
+t_p=Table(td_p,colWidths=cw_p,repeatRows=1)
+stp=[('BACKGROUND',(0,0),(-1,0),colors.HexColor('#185FA5')),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+     ('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),('FONTSIZE',(0,0),(-1,-1),7),
+     ('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+     ('TOPPADDING',(0,0),(-1,-1),2.5),('BOTTOMPADDING',(0,0),(-1,-1),2.5),
+     ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1EFE8')]),
+     ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+     ('TEXTCOLOR',(-2,1),(-2,last_p),colors.HexColor('#E24B4A')),
+     ('TEXTCOLOR',(-1,1),(-1,last_p),colors.HexColor('#185FA5')),
+     ('FONTNAME',(-2,1),(-1,last_p),'Helvetica-Bold'),
+     ('BACKGROUND',(0,last_p),(-1,last_p),colors.HexColor('#E6F1FB')),
+     ('FONTNAME',(0,last_p),(-1,last_p),'Helvetica-Bold'),
+     ('LINEABOVE',(0,last_p),(-1,last_p),1,colors.HexColor('#185FA5'))]
+for i,m in enumerate(points):
+    if m==TRANSITION_M:
+        stp+=[('BACKGROUND',(0,i+1),(-1,i+1),colors.HexColor('#FAEEDA')),
+              ('FONTNAME',(0,i+1),(-1,i+1),'Helvetica-Bold'),
+              ('LINEABOVE',(0,i+1),(-1,i+1),1.5,colors.HexColor('#BA7517'))]
+    if m==SALARY_M:
+        stp+=[('BACKGROUND',(0,i+1),(-1,i+1),colors.HexColor('#EDE9FE')),
+              ('FONTNAME',(0,i+1),(-1,i+1),'Helvetica-Bold'),
+              ('LINEABOVE',(0,i+1),(-1,i+1),1.2,colors.HexColor('#7F77DD'))]
+    if m==MIGRATE_M:
+        stp+=[('BACKGROUND',(0,i+1),(-1,i+1),colors.HexColor('#E8FAF0')),
+              ('FONTNAME',(0,i+1),(-1,i+1),'Helvetica-Bold'),
+              ('LINEABOVE',(0,i+1),(-1,i+1),1.2,colors.HexColor('#1D9E75'))]
+t_p.setStyle(TableStyle(stp)); story.append(t_p)
+story.append(note("¹ Ultra composto: Im.2 casa inteira (R$2.700 alta/95n), val 7%, CAPEX 1,2×, atraso +6m, sal R$0."))
+story.append(note("² Base: Im.2 6 suítes (R$1.300 alta/181n), val 10%, CAPEX 1,5×, sal R$12k (dez/2029+)."))
+story.append(note("◆ = Fase 2 (abr/2029+). Fundo SAR: →IBKR na saída KAUST (conversão USD). Linha verde = saída KAUST. Linha laranja = Fase 2. Linha roxa = salário."))
+
+# TABELA RENDA — cenário otimista (base)
+story.append(sec("10. TABELA DE RENDA DISPONÍVEL — JAN/2026 A DEZ/2032 (CENÁRIO BASE R$12k)"))
+story.append(hr())
+h_r=['Mês','Renda\nImóveis','Salário','Saúde\n+Manut.','Custo\nTotal','Cobert.\n%','Excedente\n→LCI','Saque\nIBKR','LCI Acum.','IBKR\nR$M']
+cw_r=[1.8*cm,1.7*cm,1.5*cm,1.6*cm,1.8*cm,1.5*cm,1.8*cm,1.6*cm,1.8*cm,1.7*cm]
+td_r=[h_r]
+sim_ot=sims['inter']   # base R$12k
+sal_base=12_000
+for m in range(N_MONTHS):
+    rim=renda_total_im(m); sal=sal_base if m>=SALARY_M else 0
+    if m >= TRANSITION_M:
+        m_ret = m - TRANSITION_M
+        saude_m = plano_saude(m_ret)
+        custo_vida_m = custo_vida(m)
+        custo_total = custo_vida_m + saude_m + MANUT_MES
+        saude_str = f"R${(saude_m+MANUT_MES)/1000:.1f}k"
+        custo_str = f"R${custo_total/1000:.1f}k"
+        rec = rim + sal
+        cob = rec / custo_total * 100 if custo_total > 0 else 0
+        cobert_s = f"{cob:.0f}%"
+        custo_ar = "—"
+    else:
+        saude_str = "—"
+        custo_str = "—"
+        cobert_s  = "—"
+        custo_ar  = "SAR 8.500*"
+    exc=sim_ot['exc'].get(m,0); saq=sim_ot['saque'].get(m,0)
+    cdi_v=sim_ot['cdi'][m]+sim_ot['lci'][m]  # CDI_res+LCI
+    cdi_s=f"R${cdi_v/1000:.0f}k" if cdi_v<1e6 else f"R${cdi_v/1e6:.2f}M"
+    sal_s=f"R${sal/1000:.0f}k" if sal>0 else ("—" if m>=TRANSITION_M else "SAR¹")
+    exc_s=f"R${exc/1000:.1f}k" if exc>0 else "—"
+    saq_s=f"R${saq/1000:.1f}k" if saq>0 else "—"
+    fase="◆ " if m>=TRANSITION_M else ""
+    td_r.append([f"{fase}{mlabel(m)}",
+        f"R${rim/1000:.1f}k" if rim>0 else "—",
+        sal_s, saude_str, custo_str, cobert_s, exc_s, saq_s, cdi_s,
+        f"{sim_ot['ibkr'][m]/1e6:.2f}M"])
+
+last_r=len(td_r)-1
+t_r=Table(td_r,colWidths=cw_r,repeatRows=1)
+str_=[('BACKGROUND',(0,0),(-1,0),colors.HexColor('#185FA5')),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+      ('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),('FONTSIZE',(0,0),(-1,-1),7.5),
+      ('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+      ('TOPPADDING',(0,0),(-1,-1),2),('BOTTOMPADDING',(0,0),(-1,-1),2),
+      ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1EFE8')]),
+      ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+      ('BACKGROUND',(0,last_r),(-1,last_r),colors.HexColor('#E6F1FB')),
+      ('FONTNAME',(0,last_r),(-1,last_r),'Helvetica-Bold'),
+      ('LINEABOVE',(0,last_r),(-1,last_r),1,colors.HexColor('#185FA5'))]
+for m in range(N_MONTHS):
+    ri=m+1
+    if m==TRANSITION_M:
+        str_+=[('BACKGROUND',(0,ri),(-1,ri),colors.HexColor('#FAEEDA')),
+               ('FONTNAME',(0,ri),(-1,ri),'Helvetica-Bold'),
+               ('LINEABOVE',(0,ri),(-1,ri),1.5,colors.HexColor('#BA7517'))]
+    elif m==SALARY_M:
+        str_+=[('BACKGROUND',(0,ri),(-1,ri),colors.HexColor('#EDE9FE')),
+               ('FONTNAME',(0,ri),(-1,ri),'Helvetica-Bold'),
+               ('LINEABOVE',(0,ri),(-1,ri),1.2,colors.HexColor('#7F77DD'))]
+    elif m>TRANSITION_M and ri!=last_r and m!=SALARY_M:
+        str_.append(('BACKGROUND',(0,ri),(-1,ri),colors.HexColor('#FFFBF2')))
+    if m>=TRANSITION_M:
+        if sim_ot['exc'].get(m,0)>0: str_.append(('TEXTCOLOR',(6,ri),(6,ri),colors.HexColor('#27500A')))
+        if sim_ot['saque'].get(m,0)>0: str_.append(('TEXTCOLOR',(7,ri),(7,ri),colors.HexColor('#A32D2D')))
+t_r.setStyle(TableStyle(str_)); story.append(t_r)
+story.append(Spacer(1,4))
+story.append(note("◆ = Fase 2 — Retorno ao Brasil (abr/2029). Linha laranja = transição de fase."))
+story.append(note("Saude+Manut. = plano saude ANS (R$2.635/mes em mar/2029, +10%/ano, +80% faixa 53 anos) + manutencao R$2k/mes."))
+story.append(note("Custo Total = custo de vida base + saude ANS + manutencao. Cobertura calculada sobre custo total."))
+story.append(note("Cambio USD/BRL fixo em R$5,80 (premissa central). Variacao cambial modelada no Monte Carlo e stress test."))
+story.append(note("Linha roxa = dez/2029 — inicio salario pesquisador R$12k/mes base (R$8k pessimista / R$16k otimista)."))
+story.append(note("LCI Acum. = reserva em LCI/RF liquida. Taxa efetiva = 88,35% CDI bruto (LCI 93pct + 5pct IR — MP 2025)."))
+story.append(note("* SAR 6.500/mês = custo de vida Arabia — já deduzido da poupança (não é despesa desta tabela)."))
+story.append(note("¹ Fase 1: sem renda imobiliária antes de set/2026 — coluna salário mostra SAR contextual."))
+story.append(PageBreak())
+
+# ── TABELA SÍNTESE UNIFICADA ─────────────────────────────────────────────────
+# 3 horizontes × 4 cenários salariais
+story.append(sec("11. SÍNTESE UNIFICADA — 3 HORIZONTES × 4 CENÁRIOS SALARIAIS"))
+story.append(hr())
+story.append(body(
+    "Três momentos-chave do planejamento: chegada ao Brasil, estabilização após 12 meses, "
+    "e projeção de longo prazo. Quatro cenários salariais a partir de dez/2029. "
+    "⚠ Dez/2032 é exercício especulativo — múltiplas premissas incertas."))
+story.append(Spacer(1,4))
+
+def fmt_k(v): return f"R${v:.1f}k"
+def fmt_m(v): return f"R${v:.2f}M"
+
+MARCOS = [
+    (38,  "MAR/2029 — Chegada ao Brasil",    "#185FA5", False),
+    (50,  "MAR/2030 — 12 meses após retorno","#1D9E75", False),
+    (83,  "DEZ/2032 — Longo prazo ⚠",        "#888780", True),
+]
+
+for m_ref, titulo, cor, especulativo in MARCOS:
+    story.append(Paragraph(titulo, ParagraphStyle('mh', fontSize=9, fontName='Helvetica-Bold',
+        textColor=colors.HexColor(cor), spaceBefore=5, spaceAfter=3)))
+    if especulativo:
+        story.append(Paragraph("⚠ Projeção especulativa — múltiplas premissas incertas (salário, câmbio, IPCA, maturação imobiliária).",
+            ParagraphStyle('sp', fontSize=7.5, fontName='Helvetica',
+            textColor=colors.HexColor('#888780'), spaceAfter=3)))
+
+    # Custo total (vida + saúde + manutenção)
+    m_ret_ref = max(0, m_ref - TRANSITION_M)
+    custo_total_ref = custo_vida(m_ref) + (plano_saude(m_ret_ref) if m_ref >= TRANSITION_M else 0) + \
+                      (MANUT_MES if m_ref >= TRANSITION_M else 0)
+
+    # Renda Im.2 por modo
+    rim2_base  = renda_liq_im2(m_ref)
+    rim2_cons  = renda_im2_param(m_ref-6, 'conservador') if m_ref >= IM2_START+6 else 0
+    rim2_otim  = renda_im2_param(m_ref,   'otimista', 1.10)
+    rim1_val   = renda_liq_im1(m_ref)  # base
+    rim1_cons  = renda_liq_im1(m_ref, 'conservador', 0.70)
+    rim1_otim  = renda_liq_im1(m_ref, 'otimista', 1.10)
+
+    # Patrimônio por cenário composto
+    def pat_comp(ibkr_d, cdi_d, val_r, fcap):
+        return (ibkr_d.get(m_ref,0) + im1_mkt_param(m_ref,fcap,val_r) +
+                im2_mkt_param(m_ref,fcap,val_r) + cripto_at(m_ref) + cdi_d.get(m_ref,0)) / 1e6
+
+    rows = [['','Ultra pessim.\ncomposto¹','Pessimista\n(R$8k)','Base\n(R$12k)','Otimista\n(R$16k)','Super Otimista\ncomposto²']]
+
+    sal_comp_ultra = 0
+    sal_comp_otim  = 16_000 if m_ref >= SALARY_M else 0
+
+    # IBKR super otimista: retorno 10% a.a. (vs 8% base) — diferencial do super otimista
+    ibkr_super = sim_otim_comp_ibkr.get(m_ref, 0) * (1.10/1.08) ** ((m_ref - MIGRATE_M)/12) if m_ref >= MIGRATE_M else sim_otim_comp_ibkr.get(m_ref,0)
+
+    for row_lbl, fn_ultra, fn_std, fn_otim in [
+        ('Renda imóveis',
+            lambda m: (rim1_cons + rim2_cons)/1000,
+            lambda k,m: renda_total_im(m)/1000,
+            lambda m: (rim1_otim + rim2_otim)/1000),
+        ('Salário',
+            lambda m: sal_comp_ultra/1000,
+            lambda k,m: (SALARY_SCENARIOS[k]['sal']/1000) if m>=SALARY_M else 0,
+            lambda m: sal_comp_otim/1000),
+        ('Total receita',
+            lambda m: (rim1_cons+rim2_cons+sal_comp_ultra)/1000,
+            lambda k,m: (renda_total_im(m)+(SALARY_SCENARIOS[k]['sal'] if m>=SALARY_M else 0))/1000,
+            lambda m: (rim1_otim+rim2_otim+sal_comp_otim)/1000),
+        ('Custo total',
+            lambda m: custo_total_ref/1000,
+            lambda k,m: custo_total_ref/1000,
+            lambda m: custo_total_ref/1000),
+        ('Excedente mensal',
+            lambda m: max(0,rim1_cons+rim2_cons+sal_comp_ultra-custo_total_ref)/1000,
+            lambda k,m: max(0,renda_total_im(m)+(SALARY_SCENARIOS[k]['sal'] if m>=SALARY_M else 0)-custo_total_ref)/1000,
+            lambda m: max(0,rim1_otim+rim2_otim+sal_comp_otim-custo_total_ref)/1000),
+        ('IBKR retirada 4%',
+            lambda m: sim_ultra_comp_ibkr.get(m_ref,0)*0.04/12/1000,
+            lambda k,m: sims[k]['ibkr'][m]*0.04/12/1000,
+            lambda m: ibkr_super*0.04/12/1000),
+        ('Reserva LCI/RF',
+            lambda m: (sim_ultra_comp_cdi.get(m_ref,0)+sim_ultra_comp_lci.get(m_ref,0))/1000,
+            lambda k,m: (sims[k]['cdi'][m]+sims[k]['lci'][m])/1000,
+            lambda m: sim_otim_comp_cdi.get(m_ref,0)/1000),
+        ('Patrimônio (val. cenário)',
+            lambda m: pat_comp(sim_ultra_comp_ibkr, sim_ultra_comp_cdi, 0.07, 1.2),
+            lambda k,m: (sims[k]['ibkr'][m]+im1_mkt(m)+im2_mkt(m)+cripto_at(m)+sims[k]['cdi'][m])/1e6,
+            lambda m: (ibkr_super+im1_mkt_param(m_ref,1.8,0.15)+im2_mkt_param(m_ref,1.8,0.15)+cripto_at(m_ref)+sim_otim_comp_cdi.get(m_ref,0))/1e6),
+    ]:
+        row = [row_lbl]
+        # Ultra pessimista composto
+        v = fn_ultra(m_ref)
+        row.append(fmt_m(v) if 'Patrimônio' in row_lbl else f"R${v:.0f}k" if 'LCI' in row_lbl else fmt_k(v))
+        # 3 cenários salariais (sem ultra — já representado pelo composto)
+        for key in ['pessim','inter','otim']:
+            v = fn_std(key, m_ref)
+            row.append(fmt_m(v) if 'Patrimônio' in row_lbl
+                       else f"R${v:.0f}k" if 'LCI' in row_lbl else fmt_k(v))
+        # Super Otimista composto
+        v = fn_otim(m_ref)
+        row.append(fmt_m(v) if 'Patrimônio' in row_lbl else f"R${v:.0f}k" if 'LCI' in row_lbl else fmt_k(v))
+        rows.append(row)
+
+    last = len(rows)-1
+    total_idx = next(i for i,r in enumerate(rows) if r[0]=='Total receita')
+    pat_idx   = next(i for i,r in enumerate(rows) if 'Patrimônio' in r[0])
+
+    t = Table(rows, colWidths=[3.8*cm,2.6*cm,2.6*cm,2.6*cm,2.6*cm,2.6*cm], repeatRows=1)
+    st = [
+        ('BACKGROUND',(0,0),(-1,0),colors.HexColor(cor)),
+        ('TEXTCOLOR',(0,0),(-1,0),colors.white),
+        ('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),
+        ('FONTSIZE',(0,0),(-1,-1),8),
+        ('ALIGN',(1,0),(-1,-1),'RIGHT'),('ALIGN',(0,0),(0,-1),'LEFT'),
+        ('TOPPADDING',(0,0),(-1,-1),2.5),('BOTTOMPADDING',(0,0),(-1,-1),2.5),
+        ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1EFE8')]),
+        ('LINEBELOW',(0,0),(-1,-1),0.3,colors.HexColor('#D3D1C7')),
+        # Colunas compostas em cinza claro
+        ('BACKGROUND',(1,1),(1,last),colors.HexColor('#FEF2F2')),
+        ('BACKGROUND',(-1,1),(-1,last),colors.HexColor('#F0FDF4')),
+        # Total receita
+        ('FONTNAME',(0,total_idx),(-1,total_idx),'Helvetica-Bold'),
+        ('BACKGROUND',(0,total_idx),(-1,total_idx),colors.HexColor('#E6F1FB')),
+        # Patrimônio
+        ('FONTNAME',(0,pat_idx),(-1,pat_idx),'Helvetica-Bold'),
+        ('BACKGROUND',(0,pat_idx),(-1,pat_idx),colors.HexColor('#E6F1FB')),
+        ('LINEABOVE',(0,pat_idx),(-1,pat_idx),1,colors.HexColor(cor)),
+    ]
+    t.setStyle(TableStyle(st))
+    story.append(t)
+    story.append(Spacer(1,6))
+
+story.append(note("Mar/2029: sem salario ainda — cenarios salariais iguais. Divergencia começa em dez/2029."))
+story.append(note("Mar/2030: 4 meses de salario computados (dez/2029–mar/2030)."))
+story.append(note("Dez/2032: projecao especulativa — usar como ordem de grandeza."))
+story.append(note("¹ Ultra pessimista composto: Im.2 casa inteira R$2.700 alta/95n, val 7%, CAPEX 1,2x, atraso +6m, sal R$0."))
+story.append(note("² Super Otimista composto: Im.2 6 suites +35% ticket/+20% occ, val 15%, CAPEX 1,8x, IBKR 10%/ano, sal R$16k (COPPETEC teto)."))
+story.append(note("Patrimônio 'val. cenário' = cada coluna usa sua própria taxa de valorização imobiliária."))
+
+story.append(Spacer(1,10))
+story.append(PageBreak())
+
+# ── COMPARATIVO TRES PLANOS ────────────────────────────────────────────────
+story.append(sec("12. COMPARATIVO SPRINT / TERCEIRA MARGEM / MASTER"))
+story.append(hr())
+story.append(body(
+    "Tres planos, mesmo ponto de partida (jan/2026), mesmo Im.2 operacional (dez/2026). "
+    "O que difere: data de saida da KAUST, teto IBKR e filosofia de consumo. "
+    "Sprint (vermelho) = emergencial, saida jul/2027. "
+    "Terceira Margem (verde) = bem viver, saida mar/2028. "
+    "Master (azul) = plano principal, saida mar/2029."))
+
+# Simulação simplificada dos outros planos para a tabela
+def _pat_simples_comp(ibkr0_usd, ibkr_teto_usd, migrate_m, cambio=5.80, ibkr_r=0.08, n=83):
+    """Simulacao simplificada para comparativo — retorna IBKR final em BRL."""
+    ibkr = ibkr0_usd * cambio
+    for m in range(n+1):
+        if m < migrate_m:
+            ibkr = ibkr*(1+ibkr_r/12) + ibkr_teto_usd*cambio
+        elif m == migrate_m:
+            sav = fv(47223, 1_133, SAV_RATE, m)   # USD — usa fv() que existe no Master
+            pen = fv(19630,   566, PEN_RATE, m)   # USD
+            ibkr = ibkr*(1+ibkr_r/12) + (sav+pen)*cambio
+        else:
+            ibkr = ibkr*(1+ibkr_r/12)
+    return ibkr
+
+pat_sprint_m  = _pat_simples_comp(10594, 3200, 18)
+pat_tm_m      = _pat_simples_comp(10594, 2300, 26)
+pat_master_m  = sims['otim']['ibkr'][83]
+
+im_val = im1_mkt(83,0.10)/1e6 + im2_mkt(83,0.10)/1e6
+
+comp_tbl = [
+    ['Marco / Metrica', 'Sprint', 'Terceira Margem', 'Master'],
+    ['Saida KAUST', 'Jul/2027', 'Mar/2028', 'Mar/2029'],
+    ['Duracao Fase 1', '18 meses', '26 meses', '38 meses'],
+    ['IBKR_TETO Fase 1', 'USD 3.200/mes', 'USD 2.300/mes', 'USD 2.800/mes'],
+    ['Custo Arabia', 'SAR 5.200 (espartao)', 'SAR 7.300 (confortavel)', 'SAR 8.500 (base+viagens)'],
+    ['Im.2 modelo', '4 bangalos (sem Caixa)', 'Casa Maior (com Caixa)', 'Casa Maior (com Caixa)'],
+    ['Plano saude retorno', 'R$2.303/mes (52a)', 'R$2.303/mes (52a)', 'R$2.635/mes (53a)'],
+    ['Cenarios salariais', '0/8/12/16k (4)', '0/12/15k (3)', '0/8/12/16k (4)'],
+    [P('IBKR dez/2032 (base)<super>C</super>', note_s),
+     f'R${pat_sprint_m/1e6:.2f}M',
+     f'R${pat_tm_m/1e6:.2f}M',
+     f'R${pat_master_m/1e6:.2f}M'],
+]
+story.append(tbl(comp_tbl,[4.5*cm,3.2*cm,3.2*cm,3.2*cm],hcol='#185FA5',last=False))
+story.append(note(
+    "C Simulacao simplificada cenario base (IBKR 8%, cambio 5,80, val 10%). "
+    "Comparativo detalhado com grafico de evolucao disponivel no relatorio Terceira Margem (secao 15). "
+    "Master acumula mais IBKR por Fase 1 mais longa (38 meses)."))
+story.append(Spacer(1,8))
+
+# Notas
+story.append(sec("NOTAS E METODOLOGIA"))
+notas=[
+    "Versão 23.0: IBKR_TETO v4 (USD 2.800/mes) · Fundo SAR 4,4% SABB · 4 tabelas sensibilidade (CAPEX×Cambio, Cambio×Occ, Ticket×Occ, Renda×CDI) · premissas expandidas com grupos tematicos · reajuste KAUST 4% jul · comparativo 3 planos.",
+    "IRPF 2026 (Lei 15.270/2025): isenção total até R$5k/mês, redutor progressivo até R$7.350, tabela tradicional acima. Salário professor visitante: já líquido (IRRF retido). Bolsa pesquisador: isenta.",
+    "CDI líquido: modelado como LCI 93% do CDI com 5% IR (MP 2025) ≈ 88,35% do CDI bruto ≈ 11,66% a.a. Mais conservador que LCI isenta (90% CDI), mais realista que Nubank 100% CDI tributado a 15% (= 85% CDI líquido).",
+    "Ouro 8% do IBKR: aprecia 6% a.a. como hedge de cauda. Não gera renda passiva — não entra no fluxo mensal. Patrimônio inclui IBKR ativo (92%) + ouro (8%).",
+    "Plano saúde ANS: reajuste máximo 10%/ano (regulado ANS). Faixa etária +80% já ativa aos 49 anos. Master retorno mar/2029 (53 anos): R$2.635/mês.",
+    "Manutenção: R$60k a cada 5 anos por imóvel × 2 = R$24k/ano = R$2k/mês. Deduzido do fluxo mensal na Fase 2.",
+    "Benchmark Im.2 auditado em campo em 15/03/2026: Vila Budião (vizinho direto, 9.7★, 112 avaliações) + Casa Mandala (frente à praia, 9.7★, 81 avaliações). Convergência: R$950–1.125/suíte/noite. Modelo usa R$1.300 alta (prêmio 20% — projeto arquitetônico único).",
+    "Fator CAPEX 1,5× base tripartite (ChatGPT/DeepSeek/Gemini/Claude). Im.1: R$136k terreno + R$170k×1,5 = R$391k. Im.2: R$523k terreno + R$700k×1,5×66% = R$1.216M.",
+    "Cisne Negro: 6 meses = stress operacional. 12 meses = evento pandêmico. Ambos cobertos pelo CDI residual. IBKR gera renda passiva 4% durante o período.",
+    "Monte Carlo v23: 7 variáveis independentes. IBKR N(8%,12%), IPCA N(4,5%,1,5%), câmbio N(5,80,0,80), ocupação N(100%,15%), CAPEX N(1,5;0,2), valorização N(10%;3%), salário Bern(85%)×N(14k;3k).",
+    "Câmbio impacta somente a retirada do IBKR (USD→BRL). Aluguel em BRL não depende de câmbio.",
+    "Documento produzido em 15/03/2026 com Claude Sonnet 4.6 (Anthropic). v23 mar/2026: IBKR_TETO v4, Fundo SAR SABB, 4 tabelas sensibilidade, premissas expandidas, reajuste KAUST, comparativo 3 planos.",
+]
+for n in notas: story.append(note(n))
+story.append(Spacer(1,8)); story.append(hr())
+story.append(Paragraph("Projeção financeira baseada em premissas e estimativas. Não constitui assessoria de investimentos. 15/03/2026.",
+    ParagraphStyle('d',fontSize=7,fontName='Helvetica',textColor=colors.HexColor('#888780'),leading=10)))
+
+doc.build(story)
+print("PDF v23 gerado — Relatorio_Master_v23.pdf")
